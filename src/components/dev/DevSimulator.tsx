@@ -15,6 +15,7 @@ import { sirenService } from '@/services/siren.service'
 import { SEED_AREAS } from '@/data/seedAreas'
 import { useAuth } from '@/contexts/AuthContext'
 import { authService } from '@/services/auth.service'
+import { isFirebaseConfigured } from '@/config/firebase.config'
 
 interface DevSimulatorProps {
   currentArea: Area | null
@@ -42,6 +43,7 @@ export function DevSimulator({
   }
 
   async function handleRoleChange(newRole: UserRole) {
+    if (isFirebaseConfigured) return
     authService.setMockRole(newRole)
     await refreshProfile()
   }
@@ -100,7 +102,13 @@ export function DevSimulator({
                     <button
                       key={r}
                       onClick={() => handleRoleChange(r)}
-                      className={`capitalize rounded-lg py-1.5 font-semibold transition border ${
+                      disabled={isFirebaseConfigured}
+                      title={
+                        isFirebaseConfigured
+                          ? 'Disabled when connected to live Firebase Auth (requires trusted custom claims)'
+                          : 'Simulate UI role in offline preview mode'
+                      }
+                      className={`capitalize rounded-lg py-1.5 font-semibold transition border disabled:opacity-40 disabled:cursor-not-allowed ${
                         role === r
                           ? 'bg-[#EB5E28] text-white border-[#EB5E28]'
                           : 'bg-[#122338] text-slate-400 border-[#1E3550] hover:text-white'
@@ -110,6 +118,11 @@ export function DevSimulator({
                     </button>
                   ))}
                 </div>
+                {isFirebaseConfigured && (
+                  <p className="mt-2 text-[10px] text-amber-400">
+                    Role simulation is disabled under live Firebase Auth. Backend access requires verified custom claims.
+                  </p>
+                )}
 
                 {/* Privileged Features Display (Guarded) */}
                 <div className="mt-2.5 pt-2 border-t border-[#1E3550] text-[11px]">

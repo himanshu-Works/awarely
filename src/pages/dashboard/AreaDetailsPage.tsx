@@ -8,10 +8,12 @@ import {
   Compass,
   CheckCircle2,
   Layers,
+  Loader2,
   X,
   AlertTriangle,
 } from 'lucide-react'
 import { useArea } from '@/contexts/AreaContext'
+import { useGeminiSafetySummary } from '@/hooks/useGeminiSafetySummary'
 import { SafetyStatusBadge } from '@/components/awareness/SafetyStatusBadge'
 import { ConfidenceBadge } from '@/components/design-system/ConfidenceBadge'
 import { DataFreshnessBadge } from '@/components/awareness/DataFreshnessBadge'
@@ -32,6 +34,11 @@ export function AreaDetailsPage() {
     requestCurrentLocation,
     isLocating,
   } = useArea()
+  const {
+    result: aiResult,
+    isGenerating: isGeneratingAi,
+    generate: generateAiSummary,
+  } = useGeminiSafetySummary(selectedArea)
 
   const latestDate = selectedArea?.latestReportAt
     ? typeof selectedArea.latestReportAt.toDate === 'function'
@@ -52,7 +59,6 @@ export function AreaDetailsPage() {
           <div className="flex items-start gap-2.5">
             <Compass className="h-4 w-4 text-teal-400 shrink-0 mt-0.5" />
             <div>
-              <strong className="text-white font-semibold">Current Area: </strong>
               <span>{currentLocationNotice}</span>
             </div>
           </div>
@@ -76,12 +82,18 @@ export function AreaDetailsPage() {
               <span>{currentLocationError}</span>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3 shrink-0">
             <button
               onClick={() => requestCurrentLocation()}
               className="text-xs font-bold underline text-white hover:text-rose-300"
             >
               Retry
+            </button>
+            <button
+              onClick={() => navigate('/search')}
+              className="text-xs font-bold underline text-teal-300 hover:text-white"
+            >
+              Select Area Manually
             </button>
             <button
               onClick={clearCurrentLocationError}
@@ -305,16 +317,43 @@ export function AreaDetailsPage() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {/* AI Summary Card */}
                 <div className="rounded-2xl border border-indigo-500/30 bg-indigo-500/10 p-5 space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 uppercase tracking-wider">
-                    <Sparkles className="h-4 w-4 text-indigo-500" />
-                    <span>AI Contextual Awareness</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 uppercase tracking-wider">
+                      <Sparkles className="h-4 w-4 text-indigo-500" />
+                      <span>{aiResult?.sourceLabel || 'Community data summary'}</span>
+                    </div>
+                    {selectedArea.reportCount >= 5 && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={isGeneratingAi}
+                        onClick={() => generateAiSummary(aiResult?.source === 'unavailable')}
+                        leftIcon={
+                          isGeneratingAi ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3.5 w-3.5" />
+                          )
+                        }
+                      >
+                        {aiResult?.source === 'unavailable'
+                          ? 'Retry'
+                          : 'Generate AI Safety Summary'}
+                      </Button>
+                    )}
                   </div>
                   <p className="text-sm text-[var(--foreground)] leading-relaxed">
-                    {selectedArea.aiSummary ||
+                    {aiResult?.summaryDoc.summaryText ||
                       'No recent AI summary generated yet. Community reports contribute to periodic synthesis updates.'}
                   </p>
-                  <div className="pt-2 text-[10px] text-[var(--foreground-muted)] border-t border-indigo-500/20">
-                    Generated from anonymous observation trends. Does not replace individual prudence.
+                  <div className="pt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[var(--foreground-muted)] border-t border-indigo-500/20">
+                    <span>
+                      {aiResult?.summaryDoc.freshnessText || 'Based on approved community observations.'}
+                    </span>
+                    <span>
+                      {selectedArea.reportCount} report{selectedArea.reportCount === 1 ? '' : 's'} •{' '}
+                      {aiResult?.summaryDoc.confidenceLabel || 'Low confidence'}
+                    </span>
                   </div>
                 </div>
 

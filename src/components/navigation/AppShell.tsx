@@ -27,6 +27,8 @@ import { BrandLogo } from '@/components/design-system/BrandLogo'
 import { ThemePaletteControl } from '@/components/theme/ThemePaletteControl'
 import { useAuth } from '@/contexts/AuthContext'
 import { useArea } from '@/contexts/AreaContext'
+import { useEmergencyAssistance } from '@/contexts/EmergencyAssistanceContext'
+import { SafetyCheckInBanner } from '@/components/emergency/SafetyCheckInBanner'
 import { authService } from '@/services/auth.service'
 import { sirenService } from '@/services/siren.service'
 import { cn } from '@/utils/cn'
@@ -50,6 +52,7 @@ export function AppShell({ children }: AppShellProps) {
   const navigate = useNavigate()
   const { user, isGuest, role, isAdmin, isDev } = useAuth()
   const { selectedArea, isLocating, requestCurrentLocation } = useArea()
+  const { openEmergencyPanel } = useEmergencyAssistance()
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [sirenActive, setSirenActive] = useState(sirenService.isPlaying)
@@ -169,6 +172,17 @@ export function AppShell({ children }: AppShellProps) {
 
         {/* Right Header Action Items */}
         <div className="flex items-center gap-2 sm:gap-3">
+          {/* Prominent Emergency Assistance Trigger (distinguishable across all palettes) */}
+          <button
+            type="button"
+            onClick={() => openEmergencyPanel()}
+            className="flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-bold text-white border border-rose-500 shadow-md hover:bg-rose-700 transition active:scale-95"
+            aria-label="I Feel Unsafe"
+          >
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden sm:inline">I Feel Unsafe</span>
+          </button>
+
           {/* Emergency Distress Siren */}
           <button
             id="siren-toggle-btn"
@@ -244,6 +258,9 @@ export function AppShell({ children }: AppShellProps) {
           </button>
         </div>
       </header>
+
+      {/* Foreground Safety Check-In Banner / "Are you okay?" Prompt */}
+      <SafetyCheckInBanner />
 
       {/* ── Main Layout Body ────────────────────────────────────────── */}
       <div className="relative flex flex-1 overflow-hidden">

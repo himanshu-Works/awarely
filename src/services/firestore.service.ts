@@ -21,11 +21,12 @@ import {
   orderBy,
   limit,
   serverTimestamp,
+  writeBatch,
   Timestamp,
   type DocumentSnapshot,
   type Unsubscribe,
 } from 'firebase/firestore'
-import { db } from '@/firebase/firebase'
+import { db, auth } from '@/firebase/firebase'
 import type { Area } from '@/types/area'
 import type { UserProfile, TrustedContact, AlertHistoryEntry } from '@/types/user'
 import type { Report, ModerationStatus } from '@/types/report'
@@ -38,12 +39,26 @@ export const COLLECTIONS = {
   areas: 'areas',
   users: 'users',
   reports: 'reports',
+  publicReports: 'publicReports',
   areaSummaries: 'areaSummaries',
   safetyEvents: 'safetyEvents',
   adminAuditLogs: 'adminAuditLogs',
   trustedContacts: (uid: string) => `users/${uid}/trustedContacts`,
   alertHistory: (uid: string) => `users/${uid}/alertHistory`,
 } as const
+
+/**
+ * Sanitized public report stored in `publicReports/{reportId}`.
+ * Contains ONLY the minimum non-identifying fields required for area-level scoring.
+ */
+export interface PublicReport {
+  areaId: string
+  rating: number
+  tags: string[]
+  timeContext: 'day' | 'evening' | 'night'
+  createdAt: Timestamp
+  moderationStatus: 'approved'
+}
 
 // ── Converters ──────────────────────────────────────────────────────
 
@@ -220,12 +235,52 @@ export const firestoreService = {
 
   // ── REPORTS (Read only on client — writes go to validateReport Cloud Function) ─
 
-  /** Fetch recent approved reports for an area. */
-  async getReportsByArea(areaId: string, maxReports = 20): Promise<Report[]> {
+  /**
+   * Fetch sanitized approved reports for an area from `publicReports`.
+   * Reads the separate public collection — private `reports/{reportId}` documents
+   * (containing reporterUid, reporterRef, and private notes) are never queried publicly.
+   */
+  async getPublicApprovedReportsByArea(areaId: string, maxReports = 100): Promise<Report[]> {
     const q = query(
-      collection(db, COLLECTIONS.reports),
+      collection(db, COLLECTIONS.publicReports),
       where('areaId', '==', areaId),
       where('moderationStatus', '==', 'approved'),
+      orderBy('createdAt', 'desc'),
+      limit(maxReports),
+    )
+    const snap = await getDocs(q)
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, any>
+      return {
+        id: d.id,
+        areaId: data.areaId,
+        isAnonymous: true,
+        rating: data.rating,
+        timeContext: data.timeContext,
+        tags: Array.isArray(data.tags) ? data.tags : [],
+        note: null,
+        reporterUid: null,
+        photoUrl: null,
+        createdAt: data.createdAt,
+        submittedAt: data.createdAt,
+        moderationStatus: 'approved',
+        weight: 1.0,
+        platform: 'web',
+        source: 'community',
+      } as Report
+    })
+  },
+
+  /** Fetch recent approved reports for an area (backwards-compatible alias). */
+  async getReportsByArea(areaId: string, maxReports = 20): Promise<Report[]> {
+    return this.getPublicApprovedReportsByArea(areaId, maxReports)
+  },
+
+  /** Fetch reports owned by the authenticated user (for My Reports). */
+  async getUserReports(uid: string, maxReports = 50): Promise<Report[]> {
+    const q = query(
+      collection(db, COLLECTIONS.reports),
+      where('reporterUid', '==', uid),
       orderBy('createdAt', 'desc'),
       limit(maxReports),
     )
@@ -233,10 +288,33 @@ export const firestoreService = {
     return snap.docs.map((d) => ({ id: d.id, ...d.data() } as Report))
   },
 
-  /** Submit a report to Firestore (tagged with moderationStatus: 'pending'). */
+  /**
+   * Submit a report to Firestore with strict allowlisted schema matching firestore.rules.
+   * Server timestamps are assigned via `serverTimestamp()`.
+   */
   async submitReportDirectly(report: Report): Promise<string> {
     const docRef = doc(db, COLLECTIONS.reports, report.id)
-    await setDoc(docRef, report)
+    const payload = {
+      id: report.id,
+      areaId: report.areaId,
+      areaName: report.areaName || null,
+      reporterUid: report.reporterUid,
+      reporterRef: report.reporterRef || 'anon_ref',
+      isAnonymous: Boolean(report.isAnonymous),
+      rating: report.rating,
+      timeContext: report.timeContext || 'evening',
+      tags: report.tags || [],
+      note: report.note ?? null,
+      photoUrl: null, // Spark-compatible: cloud photo uploads disabled; never store base64
+      createdAt: serverTimestamp(),
+      submittedAt: serverTimestamp(),
+      expiresAt: report.expiresAt || Timestamp.fromMillis(Date.now() + 90 * 86400000),
+      moderationStatus: 'pending' as const,
+      weight: 1.0,
+      platform: report.platform || 'web',
+      source: 'community' as const,
+    }
+    await setDoc(docRef, payload)
     return report.id
   },
 
@@ -408,18 +486,76 @@ export const firestoreService = {
 
   // ── ADMIN GOVERNANCE & AUDIT LOGS ─────────────────────────────────
 
-  /** Update moderation status of a community report. */
+  /**
+   * Atomically updates a private report's moderation status and syncs `publicReports/{reportId}`:
+   * - On `'approved'`: updates `reports/{reportId}` AND creates sanitized `publicReports/{reportId}` in one batch.
+   * - On any non-approved status (`rejected`, `flagged`, `archived`, `pending`):
+   *   updates `reports/{reportId}` AND deletes `publicReports/{reportId}` in one batch.
+   */
   async updateReportModeration(
     reportId: string,
     status: ModerationStatus,
     reason?: string,
   ): Promise<void> {
-    const ref = doc(db, COLLECTIONS.reports, reportId)
-    await updateDoc(ref, {
-      moderationStatus: status,
-      moderationReason: reason || null,
-      moderatedAt: serverTimestamp(),
-    })
+    const privateRef = doc(db, COLLECTIONS.reports, reportId)
+    const publicRef = doc(db, COLLECTIONS.publicReports, reportId)
+    const batch = writeBatch(db)
+
+    if (status === 'approved') {
+      const privateSnap = await getDoc(privateRef)
+      if (!privateSnap.exists()) {
+        throw new Error(`Private report ${reportId} does not exist.`)
+      }
+      const priv = privateSnap.data() as Record<string, any>
+      if (priv.moderationStatus === 'approved') {
+        throw new Error(`Report ${reportId} is already approved.`)
+      }
+      if (priv.moderationStatus === 'archived') {
+        throw new Error('Archived reports cannot be reapproved directly.')
+      }
+      if (auth.currentUser && priv.reporterUid === auth.currentUser.uid) {
+        throw new Error('Administrators cannot approve their own reports.')
+      }
+      if (priv.isDemo === true) {
+        throw new Error('Demo reports cannot be published to publicReports.')
+      }
+
+      batch.update(privateRef, {
+        moderationStatus: 'approved',
+        moderationReason: null,
+        moderatedAt: serverTimestamp(),
+      })
+
+      // Exact sanitized 6-field public allowlist (zero identifying data, notes, photos, or GPS)
+      const sanitizedPublic: PublicReport = {
+        areaId: priv.areaId,
+        rating: priv.rating,
+        tags: Array.isArray(priv.tags) ? priv.tags : [],
+        timeContext: priv.timeContext,
+        createdAt: priv.createdAt,
+        moderationStatus: 'approved',
+      }
+      batch.set(publicRef, sanitizedPublic)
+    } else {
+      batch.update(privateRef, {
+        moderationStatus: status,
+        moderationReason: reason || null,
+        moderatedAt: serverTimestamp(),
+      })
+      batch.delete(publicRef)
+    }
+
+    await batch.commit()
+  },
+
+  /**
+   * Atomically deletes a private report and its corresponding sanitized public counterpart.
+   */
+  async deleteReportAtomically(reportId: string): Promise<void> {
+    const batch = writeBatch(db)
+    batch.delete(doc(db, COLLECTIONS.reports, reportId))
+    batch.delete(doc(db, COLLECTIONS.publicReports, reportId))
+    await batch.commit()
   },
 
   /** Create an immutable administrative audit log record. */
@@ -445,31 +581,27 @@ export const firestoreService = {
     }
   },
 
-  /** Fetch reports for moderation queue with optional status filtering. */
+  /** Fetch reports for moderation queue with optional status filtering (admin-only). */
   async getAllReportsForModeration(
     statusFilter?: ModerationStatus | 'all',
     maxCount = 100,
   ): Promise<Report[]> {
-    try {
-      let q
-      if (statusFilter && statusFilter !== 'all') {
-        q = query(
-          collection(db, COLLECTIONS.reports),
-          where('moderationStatus', '==', statusFilter),
-          orderBy('createdAt', 'desc'),
-          limit(maxCount),
-        )
-      } else {
-        q = query(
-          collection(db, COLLECTIONS.reports),
-          orderBy('createdAt', 'desc'),
-          limit(maxCount),
-        )
-      }
-      const snap = await getDocs(q)
-      return snap.docs.map((d) => ({ id: d.id, ...d.data() } as Report))
-    } catch {
-      return []
+    let q
+    if (statusFilter && statusFilter !== 'all') {
+      q = query(
+        collection(db, COLLECTIONS.reports),
+        where('moderationStatus', '==', statusFilter),
+        orderBy('createdAt', 'desc'),
+        limit(maxCount),
+      )
+    } else {
+      q = query(
+        collection(db, COLLECTIONS.reports),
+        orderBy('createdAt', 'desc'),
+        limit(maxCount),
+      )
     }
+    const snap = await getDocs(q)
+    return snap.docs.map((d) => ({ id: d.id, ...d.data() } as Report))
   },
 }

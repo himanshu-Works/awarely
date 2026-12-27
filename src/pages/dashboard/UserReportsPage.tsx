@@ -77,6 +77,10 @@ export function UserReportsPage() {
                         className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold border ${
                           rep.moderationStatus === 'approved'
                             ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
+                            : rep.moderationStatus === 'rejected'
+                            ? 'bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-400'
+                            : rep.moderationStatus === 'flagged'
+                            ? 'bg-orange-500/10 border-orange-500/30 text-orange-600 dark:text-orange-400'
                             : 'bg-amber-500/10 border-amber-500/30 text-amber-600 dark:text-amber-300'
                         }`}
                       >
@@ -85,10 +89,20 @@ export function UserReportsPage() {
                             <CheckCircle2 className="h-2.5 w-2.5" />
                             <span>Approved</span>
                           </>
+                        ) : rep.moderationStatus === 'rejected' ? (
+                          <>
+                            <AlertCircle className="h-2.5 w-2.5" />
+                            <span>Rejected</span>
+                          </>
+                        ) : rep.moderationStatus === 'flagged' ? (
+                          <>
+                            <AlertTriangle className="h-2.5 w-2.5" />
+                            <span>Flagged</span>
+                          </>
                         ) : (
                           <>
                             <Clock className="h-2.5 w-2.5" />
-                            <span>In Verification</span>
+                            <span>Pending Review</span>
                           </>
                         )}
                       </span>

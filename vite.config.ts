@@ -24,7 +24,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          'firebase-core': ['firebase/app', 'firebase/auth'],
+          'firebase-core': ['firebase/app', 'firebase/auth', 'firebase/app-check'],
           'firebase-data': ['firebase/firestore', 'firebase/storage', 'firebase/functions'],
           maps: ['leaflet'],
           motion: ['framer-motion'],

@@ -14,12 +14,12 @@
  */
 
 import { Timestamp } from 'firebase/firestore'
-import type { Report, ModerationStatus, Platform } from '@/types/report'
+import { OBSERVATION_TAGS, type Report, type ModerationStatus, type Platform } from '@/types/report'
 import type { Area, TimeScores } from '@/types/area'
 import { firestoreService } from './firestore.service'
 import { calculateAreaSafetyScore } from '@/utils/scoring'
 import { auth } from '@/firebase/firebase'
-import { optimizeImage } from '@/utils/image-optimizer'
+import { isFirebaseConfigured } from '@/config/firebase.config'
 
 export interface FeedbackSubmissionData {
   areaId: string
@@ -40,22 +40,29 @@ export interface PipelineValidationResult {
 
 export interface FeedbackSubmissionResult {
   success: boolean
+  syncState: 'submitted'
   reportId: string
   moderationStatus: ModerationStatus
   message: string
+  /** Pending reports do NOT modify public safety metrics until approved by an admin. */
   recomputedMetrics: {
     reportCount: number
-    overallScore: number
+    overallScore: number | null
     timeScores: TimeScores
     confidence: 'high' | 'moderate' | 'low'
     aiCacheInvalidated: boolean
-  }
+  } | null
 }
 
-// Local storage keys for burst & rate protection
+// Local storage keys for burst & duplicate protection
 const RATE_LIMIT_STORAGE_KEY = 'awarely_feedback_rate_limits'
 const COOLDOWN_SECONDS = 90 // 1.5 minutes cooldown per area
+const DUPLICATE_WINDOW_MS = 5 * 60 * 1000 // 5 minutes duplicate guard
 const DAILY_LIMIT_PER_AREA = 5
+const VALID_OBSERVATION_TAG_SET = new Set<string>(OBSERVATION_TAGS)
+
+// In-flight guard prevents accidental double-clicks / duplicate concurrent writes
+const inFlightSubmissions = new Set<string>()
 
 interface RateLimitRecord {
   lastSubmittedAt: number
@@ -71,9 +78,11 @@ export const feedbackService = {
   validate(data: FeedbackSubmissionData): PipelineValidationResult {
     const errors: Record<string, string> = {}
 
-    // 1. Area ID check
+    // 1. Canonical area ID check
     if (!data.areaId || data.areaId.trim() === '') {
       errors.areaId = 'Please select a valid geographic area.'
+    } else if (!/^area-[a-z0-9-]+$/.test(data.areaId.trim()) || data.areaId.trim().length > 128) {
+      errors.areaId = 'Area identifier must be a valid canonical area ID.'
     }
 
     // 2. Rating check (1–5)
@@ -86,11 +95,13 @@ export const feedbackService = {
       errors.timeContext = 'Please specify visit time: Day, Evening, or Night.'
     }
 
-    // 4. Tags check (at least 1, max 6)
+    // 4. Tags check (at least 1, max 6, must be canonical observation tags)
     if (!data.tags || data.tags.length === 0) {
       errors.tags = 'Please select at least one safety observation tag.'
     } else if (data.tags.length > 6) {
       errors.tags = 'You can select up to 6 observation tags.'
+    } else if (data.tags.some((t) => !VALID_OBSERVATION_TAG_SET.has(t))) {
+      errors.tags = 'One or more observation tags are invalid.'
     }
 
     // 5. Note character limit (max 280)
@@ -98,15 +109,16 @@ export const feedbackService = {
       errors.note = `Note exceeds the 280 character limit (${data.note.length}/280).`
     }
 
-    // 6. Photo file validation (max 5MB, image types only)
+    // 6. Spark-compatible photo restriction:
+    // Cloud photo uploads require Firebase Storage (Blaze). Base64 / data URLs are forbidden.
     if (data.photoFile) {
-      const validTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/heic']
-      if (!validTypes.includes(data.photoFile.type)) {
-        errors.photo = 'Contextual photo must be JPEG, PNG, or WebP.'
-      }
-      if (data.photoFile.size > 5 * 1024 * 1024) {
-        errors.photo = 'Photo file size exceeds the 5MB maximum limit.'
-      }
+      errors.photo =
+        'Cloud photo uploads are temporarily unavailable on the no-cost Spark plan. Please submit a text-based observation.'
+    } else if (
+      data.photoUrl &&
+      (data.photoUrl.startsWith('data:') || data.photoUrl.startsWith('blob:'))
+    ) {
+      errors.photo = 'Temporary or base64 images cannot be saved to Firestore.'
     }
 
     return {
@@ -231,6 +243,7 @@ export const feedbackService = {
       timeContext,
       tags,
       isAnonymous: true,
+      moderationStatus: 'approved',
       platform: 'web',
       note: null,
       createdAt: now,
@@ -258,6 +271,7 @@ export const feedbackService = {
             rating: approxRating,
             timeContext: t,
             isAnonymous: true,
+            moderationStatus: 'approved',
             platform: 'web',
             note: null,
             createdAt: Timestamp.fromMillis(Date.now() - 48 * 3600 * 1000), // 2 days old
@@ -281,15 +295,48 @@ export const feedbackService = {
   },
 
   /**
-   * Main pipeline entry point:
-   * Validates, checks burst limits, executes moderation gate, saves report,
-   * recomputes safety scores, and invalidates AI summary cache.
+   * Check for duplicate submissions (same area + rating + timeContext + tags within window).
+   */
+  isDuplicateSubmission(areaId: string, tagSignature: string): boolean {
+    try {
+      const raw = localStorage.getItem(RATE_LIMIT_STORAGE_KEY)
+      const limits: Record<string, RateLimitRecord> = raw ? JSON.parse(raw) : {}
+      const record = limits[areaId]
+      if (!record) return false
+      const withinWindow = Date.now() - record.lastSubmittedAt < DUPLICATE_WINDOW_MS
+      return withinWindow && record.lastTagSignature === tagSignature
+    } catch {
+      return false
+    }
+  },
+
+  /**
+   * Main Spark-compatible submission entry point:
+   * - Requires authenticated, non-anonymous user under live Firebase Auth.
+   * - Validates canonical areaId, rating, tags, timeContext, note length, and blocks cloud photos/base64.
+   * - Blocks accidental duplicate / concurrent double-click submissions.
+   * - Persists report strictly with moderationStatus: 'pending' and server timestamps.
+   * - NEVER silently swallows Firestore write failures — shows success ONLY after confirmation.
+   * - Pending reports NEVER alter public safety scores or report counts until admin approval.
    */
   async submitReport(
     data: FeedbackSubmissionData,
     currentArea: Area | null,
     onProgress?: (step: string) => void,
   ): Promise<FeedbackSubmissionResult> {
+    // Step 0: Require authenticated non-anonymous user in live Firebase mode
+    const user = auth.currentUser
+    if (isFirebaseConfigured) {
+      if (!user) {
+        throw new Error('Please sign in with an account to submit a community safety report.')
+      }
+      if (user.isAnonymous) {
+        throw new Error(
+          'Guest accounts cannot submit community reports. Please sign in with a full account to contribute.',
+        )
+      }
+    }
+
     // Step 1: Validation
     onProgress?.('Validating report data...')
     const validation = this.validate(data)
@@ -298,94 +345,92 @@ export const feedbackService = {
       throw new Error(firstError || 'Validation failed.')
     }
 
-    // Step 2: Rate Limiting & Burst Protection
+    // Step 2: Duplicate & Rate Limiting Protection
     onProgress?.('Verifying submission frequency...')
+    const tagSignature = `${data.rating}_${data.timeContext}_${data.tags.slice().sort().join(',')}`
+    const dedupKey = `${data.areaId}:${tagSignature}`
+
+    if (inFlightSubmissions.has(dedupKey)) {
+      throw new Error('This report is already being submitted. Please wait.')
+    }
+    if (this.isDuplicateSubmission(data.areaId, tagSignature)) {
+      throw new Error(
+        'A matching report was just submitted for this area. Duplicate submissions are blocked.',
+      )
+    }
+
     const rateCheck = this.checkRateLimit(data.areaId)
     if (!rateCheck.allowed) {
       throw new Error(rateCheck.reason || 'Rate limit exceeded.')
     }
 
-    // Step 3: Privacy & Moderation Pipeline Setup
-    onProgress?.('Running moderation check & anonymization...')
-    const user = auth.currentUser
-    const isAnon = data.isAnonymous ?? true
-    const reporterRef = this.generateReporterRef(isAnon, user?.uid)
-
-    const now = Timestamp.now()
-    const expiresAt = Timestamp.fromMillis(Date.now() + 90 * 24 * 60 * 60 * 1000) // 90 days TTL
-
-    // In accordance with architecture: Reports are tagged 'pending' and NEVER treated as instant truth
-    const moderationStatus: ModerationStatus = 'pending'
-    const weight = 1.0 // Base credibility weight
-
-    const reportId = `rep_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`
-
-    // Optional photo URL resolution
-    let finalPhotoUrl = data.photoUrl || null
-    if (data.photoFile) {
-      onProgress?.('Optimizing & compressing contextual media...')
-      const optimized = await optimizeImage(data.photoFile)
-      // Create local object URL for instant preview / demo storage
-      finalPhotoUrl = URL.createObjectURL(optimized)
-    }
-
-    // Step 4: Construct verified report document
-    const reportDoc: Report = {
-      id: reportId,
-      areaId: data.areaId,
-      areaName: data.areaName || currentArea?.name || 'Local Area',
-      reporterUid: isAnon ? null : (user?.uid ?? null),
-      reporterRef,
-      isAnonymous: isAnon,
-      rating: data.rating,
-      timeContext: data.timeContext,
-      visitTime: data.timeContext,
-      tags: data.tags,
-      observations: data.tags,
-      note: data.note?.trim() || null,
-      photoUrl: finalPhotoUrl,
-      photoRef: finalPhotoUrl,
-      createdAt: now,
-      submittedAt: now,
-      expiresAt,
-      moderationStatus,
-      weight,
-      platform: 'web' as Platform,
-    }
-
-    // Step 5: Server-side Score Recomputation
-    onProgress?.('Recalculating community safety metrics...')
-    const recomputed = this.recomputeScores(
-      currentArea,
-      data.rating,
-      data.timeContext,
-      data.tags,
-    )
-
-    // Step 6: Persist in Firestore / local mock pipeline
-    onProgress?.('Committing observation to community ledger...')
+    inFlightSubmissions.add(dedupKey)
     try {
+      // Step 3: Privacy & Moderation Pipeline Setup
+      onProgress?.('Preparing privacy-safe report...')
+      const isAnon = data.isAnonymous ?? true
+      const reporterRef = this.generateReporterRef(isAnon, user?.uid)
+
+      const now = Timestamp.now()
+      const expiresAt = Timestamp.fromMillis(Date.now() + 90 * 24 * 60 * 60 * 1000) // 90 days TTL
+
+      // Strictly pending until reviewed by an authorized administrator
+      const moderationStatus: ModerationStatus = 'pending'
+      const weight = 1.0
+
+      // Opaque, lowercase hex document ID matching firestore.rules `^r_[a-f0-9]{16,64}$`
+      let randomHex = ''
+      if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.randomUUID === 'function') {
+        randomHex = globalThis.crypto.randomUUID().replace(/-/g, '').toLowerCase()
+      } else if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(16)
+        globalThis.crypto.getRandomValues(bytes)
+        randomHex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+      } else {
+        throw new Error('Secure random ID generation is unavailable in this environment.')
+      }
+      const reportId = `r_${randomHex}`
+
+      // Step 4: Construct allowlisted report document (Spark-compatible: photoUrl strictly null)
+      const reportDoc: Report = {
+        id: reportId,
+        areaId: data.areaId.trim(),
+        areaName: data.areaName || currentArea?.name || 'Local Area',
+        reporterUid: user?.uid ?? null,
+        reporterRef,
+        isAnonymous: isAnon,
+        rating: data.rating,
+        timeContext: data.timeContext,
+        tags: data.tags,
+        note: data.note?.trim() || null,
+        photoUrl: null,
+        createdAt: now,
+        submittedAt: now,
+        expiresAt,
+        moderationStatus,
+        weight,
+        platform: 'web' as Platform,
+        source: 'community',
+      }
+
+      // Step 5: Persist directly to Firestore — NEVER swallow write failures
+      onProgress?.('Saving report to Firestore...')
       await firestoreService.submitReportDirectly(reportDoc)
-    } catch (err) {
-      console.warn('[Awarely Feedback] Direct Firestore write skipped, proceeding with pipeline state:', err)
-    }
 
-    // Step 7: Record rate-limit stamp to prevent burst submissions
-    const tagSignature = `${data.rating}_${data.tags.slice().sort().join(',')}`
-    this.recordSubmission(data.areaId, tagSignature)
+      // Step 6: Record rate-limit stamp ONLY after confirmed persistence
+      this.recordSubmission(data.areaId, tagSignature)
 
-    return {
-      success: true,
-      reportId,
-      moderationStatus,
-      message: 'Your report has entered the community verification pipeline. Safety scores recomputed.',
-      recomputedMetrics: {
-        reportCount: recomputed.reportCount,
-        overallScore: recomputed.overallScore,
-        timeScores: recomputed.timeScores,
-        confidence: recomputed.confidence,
-        aiCacheInvalidated: true,
-      },
+      return {
+        success: true,
+        syncState: 'submitted',
+        reportId,
+        moderationStatus,
+        message:
+          'Your report has been saved and queued for administrator verification. It will affect public safety metrics only after approval.',
+        recomputedMetrics: null,
+      }
+    } finally {
+      inFlightSubmissions.delete(dedupKey)
     }
   },
 }

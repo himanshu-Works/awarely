@@ -140,18 +140,14 @@ export const authService = {
   /** Sign in with email and password. */
   async signInWithEmail(email: string, password: string): Promise<UserCredential> {
     if (!isFirebaseConfigured) {
-      const role: UserRole = email.includes('admin')
-        ? 'admin'
-        : email.includes('dev')
-        ? 'dev'
-        : 'user'
+      // Never auto-assign privileged roles based on email text or domain.
       const u = {
         uid: `demo-user-${Date.now()}`,
         isAnonymous: false,
         displayName: email.split('@')[0],
         email,
       } as unknown as User
-      mockProfile = createDefaultUserProfile(u.uid, u.displayName, email, role, false)
+      mockProfile = createDefaultUserProfile(u.uid, u.displayName, email, 'user', false)
       notifyAuthListeners(u)
       return { user: u } as UserCredential
     }
@@ -163,8 +159,10 @@ export const authService = {
     email: string,
     password: string,
     displayName: string,
-    role: UserRole = 'user',
+    _requestedRole?: UserRole,
   ): Promise<UserCredential> {
+    // Self-registration is strictly forced to standard 'user' role.
+    const assignedRole: UserRole = 'user'
     if (!isFirebaseConfigured) {
       const u = {
         uid: `demo-user-${Date.now()}`,
@@ -172,7 +170,7 @@ export const authService = {
         displayName,
         email,
       } as unknown as User
-      mockProfile = createDefaultUserProfile(u.uid, displayName, email, role, false)
+      mockProfile = createDefaultUserProfile(u.uid, displayName, email, assignedRole, false)
       notifyAuthListeners(u)
       return { user: u } as UserCredential
     }
@@ -180,12 +178,12 @@ export const authService = {
     const credential = await createUserWithEmailAndPassword(auth, email, password)
     await updateProfile(credential.user, { displayName })
 
-    // Create initial user document in Firestore with preferences and consent
+    // Create initial user document in Firestore with standard 'user' role only
     const initialProfile = createDefaultUserProfile(
       credential.user.uid,
       displayName,
       email,
-      role,
+      assignedRole,
       false,
     )
     await firestoreService.createUserProfile(initialProfile)
@@ -254,8 +252,14 @@ export const authService = {
     return firestoreService.getUserProfile(targetUid)
   },
 
-  /** Developer tool: switch active role for testing RBAC */
+  /** Developer tool: switch active role ONLY in offline unconfigured preview mode.
+   *  Strictly a no-op when connected to real Firebase Auth so client-side simulation
+   *  can never impersonate roles or grant backend permissions. */
   setMockRole(role: UserRole) {
+    if (isFirebaseConfigured) {
+      console.warn('[Awarely] Client-side role simulation is disabled when Firebase Auth is configured.')
+      return
+    }
     if (mockProfile) {
       mockProfile.role = role
     }

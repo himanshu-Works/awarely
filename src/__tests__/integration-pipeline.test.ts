@@ -25,6 +25,11 @@ vi.mock('@/services/firestore.service', () => ({
       }
     }),
     createAdminAuditLog: vi.fn().mockResolvedValue('audit-log-1'),
+    getPublicApprovedReportsByArea: vi.fn().mockImplementation(async (areaId: string) => {
+      return Array.from(mockFirestoreReports.values()).filter(
+        (r) => r.areaId === areaId && r.moderationStatus === 'approved' && r.isDemo !== true,
+      )
+    }),
     getReportsByArea: vi.fn().mockImplementation(async (areaId: string) => {
       return Array.from(mockFirestoreReports.values()).filter(
         (r) => r.areaId === areaId && r.moderationStatus === 'approved',

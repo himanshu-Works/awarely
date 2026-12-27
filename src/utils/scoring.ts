@@ -403,9 +403,11 @@ export function calculateAreaSafetyScore(
   const disclaimer =
     'This prototype score synthesizes community-perceived comfort and environmental observations. It is NOT an objective measure of crime or actual safety, and must not be used as a predictive crime indicator.'
 
-  // Filter approved or valid reports
+  // STRICT MODERATION GATE: Only explicitly approved, non-demo reports may
+  // contribute to public safety scores and report counts.
+  // Pending, rejected, flagged, archived, demo, and unstatused reports are excluded.
   const approvedReports = reports.filter(
-    (r) => !r.moderationStatus || r.moderationStatus === 'approved' || r.moderationStatus === 'pending',
+    (r) => r.moderationStatus === 'approved' && r.isDemo !== true,
   )
 
   if (approvedReports.length === 0) {
