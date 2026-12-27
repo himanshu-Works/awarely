@@ -9,12 +9,16 @@ import {
   Sun,
   Moon,
   Shield,
+  ShieldAlert,
   AlertCircle,
   AlertTriangle,
   Compass,
+  Loader2,
   X,
 } from 'lucide-react'
 import { useArea } from '@/contexts/AreaContext'
+import { useEmergencyAssistance } from '@/contexts/EmergencyAssistanceContext'
+import { useGeminiSafetySummary } from '@/hooks/useGeminiSafetySummary'
 import { SafetyStatusBadge } from '@/components/awareness/SafetyStatusBadge'
 import { ConfidenceBadge } from '@/components/design-system/ConfidenceBadge'
 import { DataFreshnessBadge } from '@/components/awareness/DataFreshnessBadge'
@@ -33,6 +37,12 @@ export function DashboardHomePage() {
     clearCurrentLocationNotice,
     clearCurrentLocationError,
   } = useArea()
+  const {
+    result: aiResult,
+    isGenerating: isGeneratingAi,
+    generate: generateAiSummary,
+  } = useGeminiSafetySummary(selectedArea)
+  const { openEmergencyPanel } = useEmergencyAssistance()
 
   const latestDate = selectedArea?.latestReportAt
     ? typeof selectedArea.latestReportAt.toDate === 'function'
@@ -48,7 +58,6 @@ export function DashboardHomePage() {
           <div className="flex items-start gap-2.5">
             <Compass className="h-4 w-4 text-teal-400 shrink-0 mt-0.5" />
             <div>
-              <strong className="text-white font-semibold">Location Notice: </strong>
               <span>{currentLocationNotice}</span>
             </div>
           </div>
@@ -72,12 +81,18 @@ export function DashboardHomePage() {
               <span>{currentLocationError}</span>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3 shrink-0">
             <button
               onClick={() => requestCurrentLocation()}
               className="text-xs font-bold underline text-white hover:text-rose-300"
             >
               Retry
+            </button>
+            <button
+              onClick={() => navigate('/search')}
+              className="text-xs font-bold underline text-teal-300 hover:text-white"
+            >
+              Select Area Manually
             </button>
             <button
               onClick={clearCurrentLocationError}
@@ -124,6 +139,15 @@ export function DashboardHomePage() {
             >
               Search Area
             </Button>
+
+            <button
+              type="button"
+              onClick={() => openEmergencyPanel()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 border border-rose-500 px-4 py-2.5 text-xs font-bold text-white hover:bg-rose-700 transition shadow-md"
+            >
+              <ShieldAlert className="h-4 w-4" />
+              <span>I Feel Unsafe</span>
+            </button>
 
             <button
               onClick={async () => {
@@ -253,28 +277,52 @@ export function DashboardHomePage() {
               </div>
 
               <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface-muted)]/40 p-4">
-                <span className="text-xs text-[var(--foreground-muted)]">AI Context</span>
+                <span className="text-xs text-[var(--foreground-muted)]">Summary Source</span>
                 <div className="mt-1 flex items-center gap-1.5 text-xs text-indigo-600 dark:text-indigo-300 font-medium">
                   <Sparkles className="h-4 w-4 text-indigo-500 dark:text-indigo-400 shrink-0" />
                   <span className="truncate">
-                    {selectedArea.aiSummary ? 'Available' : 'Pending Data'}
+                    {aiResult ? aiResult.sourceLabel : 'Pending Data'}
                   </span>
                 </div>
               </div>
             </div>
 
-            {/* AI Summary Teaser */}
-            {selectedArea.aiSummary && (
-              <div className="rounded-2xl border border-indigo-500/20 bg-indigo-500/10 dark:bg-indigo-950/20 p-4 space-y-1.5">
+            {/* AI Safety Summary Section */}
+            <div className="rounded-2xl border border-indigo-500/20 bg-indigo-500/10 dark:bg-indigo-950/20 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
                   <Sparkles className="h-4 w-4 text-indigo-500 dark:text-indigo-400" />
-                  <span>AI Community Synthesis</span>
+                  <span>{aiResult?.sourceLabel || 'Community Safety Summary'}</span>
                 </div>
-                <p className="text-xs sm:text-sm text-[var(--foreground-secondary)] leading-relaxed">
-                  {selectedArea.aiSummary}
-                </p>
+                {selectedArea.reportCount >= 5 && (
+                  <button
+                    type="button"
+                    disabled={isGeneratingAi}
+                    onClick={() => generateAiSummary(aiResult?.source === 'unavailable')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1 text-[11px] font-bold text-indigo-700 dark:text-indigo-200 hover:bg-indigo-500/25 transition disabled:opacity-50"
+                  >
+                    {isGeneratingAi && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>
+                      {aiResult?.source === 'unavailable'
+                        ? 'Retry'
+                        : 'Generate AI Safety Summary'}
+                    </span>
+                  </button>
+                )}
               </div>
-            )}
+              {selectedArea.reportCount === 0 ? (
+                <div className="text-xs text-[var(--foreground-secondary)] space-y-0.5">
+                  <p className="font-semibold text-[var(--foreground)]">
+                    Community Safety Data: Not Available Yet
+                  </p>
+                  <p>No recent community reports are available for this area.</p>
+                </div>
+              ) : (
+                <p className="text-xs sm:text-sm text-[var(--foreground-secondary)] leading-relaxed">
+                  {aiResult?.summaryDoc.summaryText}
+                </p>
+              )}
+            </div>
 
             {/* Top Observations */}
             {selectedArea.topObservations && selectedArea.topObservations.length > 0 && (

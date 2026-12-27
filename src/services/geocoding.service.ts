@@ -29,11 +29,34 @@ export interface AreaSuggestion {
   secondaryText: string
   areaType: 'neighborhood' | 'locality' | 'market' | 'station' | 'chowk' | 'district' | 'road'
   isRoad: boolean
+  isEstablishment?: boolean
   containingAreaHint?: string
   coordinates?: { lat: number; lng: number }
   bounds?: AreaBounds
   resolutionSource?: string
+  geocodingProvider?: string
+  providerStatus?: string
+  geoapifyResultType?: string
+  providerDistanceMeters?: number | null
+  rankConfidence?: number | null
+  availableComponents?: string[]
+  selectedComponent?: string
+  resolvedLocality?: string
+  resolvedCity?: string
+  countryCode?: string
+  isApproximateArea?: boolean
   fallbackUsed?: boolean
+}
+
+export interface ReverseGeocodeDiagnosticResult {
+  suggestion: AreaSuggestion
+  /** Transient in-memory comparison coords only; never log, persist, or display. */
+  requestCoords: { lat: number; lng: number }
+  /** Transient in-memory comparison coords only; never log, persist, or display. */
+  returnedFeatureCoords: { lat: number; lng: number } | null
+  providerDistanceMeters: number | null
+  rankConfidence: number | null
+  availableComponents: string[]
 }
 
 /**
@@ -1095,8 +1118,8 @@ export const geocodingService = {
   }> {
     let elevationNotice: string | undefined
 
-    // ── Check Road Elevation Protocol (Catalog or Pre-hinted) ────────
-    if (suggestion.isRoad) {
+    // ── Check Road / Establishment Elevation Protocol ─────────────────
+    if (suggestion.isRoad || (suggestion.isEstablishment && suggestion.containingAreaHint)) {
       const containingHint = suggestion.containingAreaHint || 'the surrounding neighborhood'
       elevationNotice = `Awarely provides area-level awareness. Your search for "${suggestion.mainText}" has been elevated to ${containingHint}.`
 
@@ -1255,27 +1278,41 @@ export const geocodingService = {
 
     // ── Generate Canonical Area ID ─────────────────────────────────────
     const parts = suggestion.secondaryText.split(',').map((s) => s.trim())
-    const city = parts[0] && parts[0] !== 'Global Discovery (Area resolution)' ? parts[0] : 'Metro'
+    const cityFromSecondary =
+      parts[0] &&
+      parts[0] !== 'Global Discovery (Area resolution)' &&
+      parts[0] !== 'Global Discovery'
+        ? parts[0]
+        : 'Metro'
+    const city = suggestion.resolvedCity || cityFromSecondary
     const country = parts[parts.length - 1] || 'Region'
-    let countryCode = 'XX'
-    const lowerSec = suggestion.secondaryText.toLowerCase()
-    if (lowerSec.includes('india')) countryCode = 'IN'
-    else if (lowerSec.includes('uk') || lowerSec.includes('united kingdom')) countryCode = 'GB'
-    else if (lowerSec.includes('japan')) countryCode = 'JP'
-    else if (lowerSec.includes('france')) countryCode = 'FR'
-    else if (lowerSec.includes('united states') || lowerSec.includes('usa')) countryCode = 'US'
-    else if (lowerSec.includes('australia')) countryCode = 'AU'
-    else if (lowerSec.includes('brazil')) countryCode = 'BR'
-    else if (lowerSec.includes('south africa')) countryCode = 'ZA'
+    let countryCode = suggestion.countryCode || 'XX'
+    if (countryCode === 'XX') {
+      const lowerSec = suggestion.secondaryText.toLowerCase()
+      if (lowerSec.includes('india')) countryCode = 'IN'
+      else if (lowerSec.includes('uk') || lowerSec.includes('united kingdom')) countryCode = 'GB'
+      else if (lowerSec.includes('japan')) countryCode = 'JP'
+      else if (lowerSec.includes('france')) countryCode = 'FR'
+      else if (lowerSec.includes('united states') || lowerSec.includes('usa')) countryCode = 'US'
+      else if (lowerSec.includes('australia')) countryCode = 'AU'
+      else if (lowerSec.includes('brazil')) countryCode = 'BR'
+      else if (lowerSec.includes('south africa')) countryCode = 'ZA'
+    }
 
-    const primaryName = suggestion.containingAreaHint || suggestion.mainText
+    const primaryName =
+      suggestion.containingAreaHint ||
+      suggestion.resolvedLocality ||
+      suggestion.mainText
 
     const components: GeographicComponents = {
       neighborhood: primaryName,
       city,
       country,
       countryCode,
-      primaryAreaType: suggestion.isRoad ? 'neighborhood' : (suggestion.areaType as any),
+      primaryAreaType:
+        suggestion.isRoad || suggestion.isEstablishment
+          ? 'neighborhood'
+          : (suggestion.areaType as any),
       isRoadDerived: suggestion.isRoad,
       originalQuery: suggestion.mainText,
     }
@@ -1292,18 +1329,27 @@ export const geocodingService = {
       }
     }
 
-    // ── New Unreported Area Creation (Zero Fabrication Rule) ───────────
-    const defaultCenter = suggestion.coordinates || { lat: 26.85, lng: 80.99 }
-    const defaultBounds: AreaBounds = suggestion.bounds || {
-      northEast: {
-        latitude: defaultCenter.lat + 0.008,
-        longitude: defaultCenter.lng + 0.008,
-      },
-      southWest: {
-        latitude: defaultCenter.lat - 0.008,
-        longitude: defaultCenter.lng - 0.008,
-      },
-    }
+    // ── New Unreported Area Creation (Zero Fabrication Rule, no hardcoded city coords) ──
+    const hasCoords =
+      typeof suggestion.coordinates?.lat === 'number' &&
+      typeof suggestion.coordinates?.lng === 'number'
+    const defaultBounds: AreaBounds =
+      suggestion.bounds ||
+      (hasCoords
+        ? {
+            northEast: {
+              latitude: suggestion.coordinates!.lat + 0.008,
+              longitude: suggestion.coordinates!.lng + 0.008,
+            },
+            southWest: {
+              latitude: suggestion.coordinates!.lat - 0.008,
+              longitude: suggestion.coordinates!.lng - 0.008,
+            },
+          }
+        : {
+            northEast: { latitude: 0, longitude: 0 },
+            southWest: { latitude: 0, longitude: 0 },
+          })
 
     const newArea = createUnreportedArea(
       canonicalId,
@@ -1311,7 +1357,7 @@ export const geocodingService = {
       city,
       country,
       defaultBounds,
-      defaultCenter,
+      suggestion.coordinates,
     )
 
     return {
@@ -1328,17 +1374,44 @@ export const geocodingService = {
    * Coordinate precision is always truncated (~111m) before processing.
    */
   async reverseGeocode(lat: number, lng: number): Promise<AreaSuggestion> {
+    const diag = await this.reverseGeocodeWithDiagnostics(lat, lng)
+    return diag.suggestion
+  },
+
+  async reverseGeocodeWithDiagnostics(lat: number, lng: number): Promise<ReverseGeocodeDiagnosticResult> {
     const coarseLat = Math.round(lat * 1000) / 1000
     const coarseLng = Math.round(lng * 1000) / 1000
+    const requestCoords = { lat: coarseLat, lng: coarseLng }
 
-    // 1. Primary: Geoapify Reverse Geocoding (Zero-Cost, Privacy-Truncated)
+    // 1. Primary: Geoapify Reverse Geocoding (Zero-Cost, Area-Only, Privacy-Truncated)
+    let geoapifyStatus = 'UNCONFIGURED'
+    let geoapifyDistance: number | null = null
+    let geoapifyConfidence: number | null = null
+    let geoapifyComponents: string[] = []
+    let geoapifyReturnedCoords: { lat: number; lng: number } | null = null
+    let geoapifyResultType: string | undefined
+
     if (isGeoapifyConfigured()) {
       try {
-        const geoapifySuggestion = await geoapifyService.reverseGeocode(coarseLat, coarseLng)
-        if (geoapifySuggestion) {
-          return geoapifySuggestion
+        const meta = await geoapifyService.reverseGeocodeWithMeta(coarseLat, coarseLng)
+        geoapifyStatus = meta.providerStatus
+        geoapifyDistance = meta.providerDistanceMeters ?? null
+        geoapifyConfidence = meta.rankConfidence ?? null
+        geoapifyComponents = meta.availableComponents || []
+        geoapifyReturnedCoords = meta.returnedFeatureCoords ?? null
+        geoapifyResultType = meta.resultType
+        if (meta.suggestion) {
+          return {
+            suggestion: meta.suggestion,
+            requestCoords: meta.requestCoords || requestCoords,
+            returnedFeatureCoords: geoapifyReturnedCoords,
+            providerDistanceMeters: geoapifyDistance,
+            rankConfidence: geoapifyConfidence,
+            availableComponents: geoapifyComponents,
+          }
         }
       } catch (err) {
+        geoapifyStatus = 'NETWORK_ERROR'
         console.warn('[Awarely] Geoapify reverse lookup notice:', err)
       }
     }
@@ -1410,19 +1483,32 @@ export const geocodingService = {
           }
 
           return {
-            placeId: bestResult.place_id || `geo-${coarseLat}-${coarseLng}`,
-            mainText,
-            secondaryText,
-            areaType:
-              extracted.primaryAreaType === 'road_fallback' ||
-              (extracted.primaryAreaType as string) === 'sublocality'
-                ? 'neighborhood'
-                : (extracted.primaryAreaType as any),
-            isRoad: false,
-            coordinates: { lat: coarseLat, lng: coarseLng },
-            bounds,
-            resolutionSource: 'Google Geocoder (Browser Reverse Geocode)',
-            fallbackUsed: false,
+            suggestion: {
+              placeId: bestResult.place_id || `geo-${coarseLat}-${coarseLng}`,
+              mainText,
+              secondaryText,
+              areaType:
+                extracted.primaryAreaType === 'road_fallback' ||
+                (extracted.primaryAreaType as string) === 'sublocality'
+                  ? 'neighborhood'
+                  : (extracted.primaryAreaType as any),
+              isRoad: false,
+              coordinates: { lat: coarseLat, lng: coarseLng },
+              bounds,
+              resolutionSource: 'Google Geocoder (Browser Reverse Geocode)',
+              geocodingProvider: 'Google Geocoder',
+              providerStatus: 'OK',
+              selectedComponent: neighborhood ? 'neighborhood' : 'city',
+              resolvedLocality: mainText,
+              resolvedCity: city,
+              isApproximateArea: !neighborhood,
+              fallbackUsed: false,
+            },
+            requestCoords,
+            returnedFeatureCoords: { lat: coarseLat, lng: coarseLng },
+            providerDistanceMeters: null,
+            rankConfidence: null,
+            availableComponents: neighborhood ? ['neighborhood', 'city'] : ['city'],
           }
         }
       } catch (err) {
@@ -1439,15 +1525,27 @@ export const geocodingService = {
         coarseLng <= a.bounds.northEast.longitude
       ) {
         return {
-          placeId: a.id,
-          mainText: a.name,
-          secondaryText: `${a.city}, ${a.country}`,
-          areaType: 'neighborhood',
-          isRoad: false,
-          coordinates: { lat: coarseLat, lng: coarseLng },
-          bounds: a.bounds,
-          resolutionSource: 'Curated Seed Area (Geographic Bounds)',
-          fallbackUsed: true,
+          suggestion: {
+            placeId: a.id,
+            mainText: a.name,
+            secondaryText: `${a.city}, ${a.country}`,
+            areaType: 'neighborhood',
+            isRoad: false,
+            coordinates: { lat: coarseLat, lng: coarseLng },
+            bounds: a.bounds,
+            resolutionSource: 'Curated Seed Area (Geographic Bounds)',
+            geocodingProvider: 'Local Seed Catalog',
+            providerStatus: geoapifyStatus,
+            selectedComponent: 'seed_bounds',
+            resolvedLocality: a.name,
+            resolvedCity: a.city,
+            fallbackUsed: true,
+          },
+          requestCoords,
+          returnedFeatureCoords: geoapifyReturnedCoords,
+          providerDistanceMeters: geoapifyDistance,
+          rankConfidence: geoapifyConfidence,
+          availableComponents: geoapifyComponents,
         }
       }
     }
@@ -1462,10 +1560,22 @@ export const geocodingService = {
           coarseLng <= cat.bounds.northEast.longitude
         ) {
           return {
-            ...cat,
-            coordinates: { lat: coarseLat, lng: coarseLng },
-            resolutionSource: 'Local Catalog Boundary Match',
-            fallbackUsed: true,
+            suggestion: {
+              ...cat,
+              coordinates: { lat: coarseLat, lng: coarseLng },
+              resolutionSource: 'Local Catalog Boundary Match',
+              geocodingProvider: 'Local Search Catalog',
+              providerStatus: geoapifyStatus,
+              selectedComponent: 'catalog_bounds',
+              resolvedLocality: cat.mainText,
+              resolvedCity: cat.secondaryText.split(',')[0]?.trim(),
+              fallbackUsed: true,
+            },
+            requestCoords,
+            returnedFeatureCoords: geoapifyReturnedCoords,
+            providerDistanceMeters: geoapifyDistance,
+            rankConfidence: geoapifyConfidence,
+            availableComponents: geoapifyComponents,
           }
         }
       }
@@ -1489,28 +1599,55 @@ export const geocodingService = {
 
     if (closestCat && minDistance < 0.01) {
       return {
-        placeId: `rev-${closestCat.placeId}-${coarseLat}-${coarseLng}`,
-        mainText: closestCat.mainText,
-        secondaryText: closestCat.secondaryText,
-        areaType: closestCat.areaType,
-        isRoad: false,
-        coordinates: { lat: coarseLat, lng: coarseLng },
-        containingAreaHint: closestCat.containingAreaHint,
-        resolutionSource: 'Local Catalog Boundary Match',
-        fallbackUsed: true,
+        suggestion: {
+          placeId: `rev-${closestCat.placeId}-${coarseLat}-${coarseLng}`,
+          mainText: closestCat.mainText,
+          secondaryText: closestCat.secondaryText,
+          areaType: closestCat.areaType,
+          isRoad: false,
+          coordinates: { lat: coarseLat, lng: coarseLng },
+          containingAreaHint: closestCat.containingAreaHint,
+          resolutionSource: 'Local Catalog Boundary Match',
+          geocodingProvider: 'Local Search Catalog',
+          providerStatus: geoapifyStatus,
+          selectedComponent: 'catalog_proximity',
+          resolvedLocality: closestCat.mainText,
+          resolvedCity: closestCat.secondaryText.split(',')[0]?.trim(),
+          fallbackUsed: true,
+        },
+        requestCoords,
+        returnedFeatureCoords: geoapifyReturnedCoords,
+        providerDistanceMeters: geoapifyDistance,
+        rankConfidence: geoapifyConfidence,
+        availableComponents: geoapifyComponents,
       }
     }
 
     // 5. Generic geographic resolution for any uncatalogued coordinate worldwide
     return {
-      placeId: `rev-global-${coarseLat}-${coarseLng}`,
-      mainText: `Local Area (${coarseLat.toFixed(2)}, ${coarseLng.toFixed(2)})`,
-      secondaryText: 'Global Discovery, Worldwide',
-      areaType: 'locality',
-      isRoad: false,
-      coordinates: { lat: coarseLat, lng: coarseLng },
-      resolutionSource: 'Dynamic Geographic Locality Synthesis',
-      fallbackUsed: true,
+      suggestion: {
+        placeId: `rev-global-${coarseLat}-${coarseLng}`,
+        mainText: `Local Area (${coarseLat.toFixed(2)}, ${coarseLng.toFixed(2)})`,
+        secondaryText: 'Global Discovery, Worldwide',
+        areaType: 'locality',
+        isRoad: false,
+        coordinates: { lat: coarseLat, lng: coarseLng },
+        resolutionSource: 'Dynamic Geographic Locality Synthesis',
+        geocodingProvider: isGeoapifyConfigured() ? 'Geoapify' : 'None',
+        providerStatus: geoapifyStatus,
+        geoapifyResultType,
+        providerDistanceMeters: geoapifyDistance,
+        rankConfidence: geoapifyConfidence,
+        availableComponents: geoapifyComponents,
+        selectedComponent: 'unresolved',
+        isApproximateArea: true,
+        fallbackUsed: true,
+      },
+      requestCoords,
+      returnedFeatureCoords: geoapifyReturnedCoords,
+      providerDistanceMeters: geoapifyDistance,
+      rankConfidence: geoapifyConfidence,
+      availableComponents: geoapifyComponents,
     }
   },
 }

@@ -18,6 +18,7 @@ import { Timestamp } from 'firebase/firestore'
 import { firestoreService } from './firestore.service'
 import { scoringService } from './scoring.service'
 import { aiSafetyEngineService } from './ai-safety-engine.service'
+import { isFirebaseConfigured } from '@/config/firebase.config'
 import type { Report } from '@/types/report'
 import type { AdminAuditLog, AdminActionType } from '@/types/admin'
 
@@ -67,12 +68,7 @@ export class AdminService {
       timestamp: now,
     }
 
-    let id = `audit-${Date.now()}`
-    try {
-      id = await firestoreService.createAdminAuditLog(logData)
-    } catch {
-      // Fallback in-memory
-    }
+    const id = await firestoreService.createAdminAuditLog(logData)
 
     const log: AdminAuditLog = { id, ...logData }
     inMemoryAuditLogs.unshift(log)
@@ -83,18 +79,17 @@ export class AdminService {
    * Fetch recent administrative audit logs.
    */
   async getAuditLogs(maxCount = 50): Promise<AdminAuditLog[]> {
-    try {
-      const logs = await firestoreService.getAdminAuditLogs(maxCount)
-      if (logs.length > 0) return logs
-    } catch {
-      // Fallback to in-memory
+    const logs = await firestoreService.getAdminAuditLogs(maxCount)
+    if (isFirebaseConfigured || logs.length > 0) {
+      return logs
     }
     return inMemoryAuditLogs.slice(0, maxCount)
   }
 
   /**
    * Approve a community report.
-   * Downstream: recalculates area score, updates confidence, and invalidates AI summary.
+   * Propagates Firestore write failures instead of faking success.
+   * Downstream: recalculates area score from APPROVED reports and invalidates AI summary.
    */
   async approveReport(
     admin: AdminActor,
@@ -102,12 +97,8 @@ export class AdminService {
     areaId: string,
     areaName?: string,
   ): Promise<{ auditLog: AdminAuditLog; scoreResult?: unknown }> {
-    // 1. Update report moderation status
-    try {
-      await firestoreService.updateReportModeration(reportId, 'approved')
-    } catch {
-      // Local fallback handled in UI state
-    }
+    // 1. Update report moderation status (enforced as admin-only by Firestore rules)
+    await firestoreService.updateReportModeration(reportId, 'approved')
 
     // 2. Log action in audit trail
     const auditLog = await this.logAction(
@@ -121,21 +112,16 @@ export class AdminService {
       },
     )
 
-    // 3. Downstream recalculation of area score & invalidation of AI summary
+    // 3. Downstream recalculation strictly from approved reports
     aiSafetyEngineService.invalidateCache(areaId)
-    let scoreResult = undefined
-    try {
-      scoreResult = await scoringService.recalculateAreaScore(areaId)
-    } catch {
-      // Handle demo/offline gracefully
-    }
+    const scoreResult = await scoringService.recalculateAreaScore(areaId)
 
     return { auditLog, scoreResult }
   }
 
   /**
    * Reject a community report.
-   * Downstream: recalculates area score, updates confidence, and invalidates AI summary.
+   * Propagates Firestore write failures instead of faking success.
    */
   async rejectReport(
     admin: AdminActor,
@@ -144,14 +130,8 @@ export class AdminService {
     reason: string = 'Violates community contribution veracity standards',
     areaName?: string,
   ): Promise<{ auditLog: AdminAuditLog; scoreResult?: unknown }> {
-    // 1. Update report status
-    try {
-      await firestoreService.updateReportModeration(reportId, 'rejected', reason)
-    } catch {
-      // Local fallback handled in UI state
-    }
+    await firestoreService.updateReportModeration(reportId, 'rejected', reason)
 
-    // 2. Log action in audit trail
     const auditLog = await this.logAction(
       admin,
       'REJECT_REPORT',
@@ -164,14 +144,8 @@ export class AdminService {
       },
     )
 
-    // 3. Downstream recalculation
     aiSafetyEngineService.invalidateCache(areaId)
-    let scoreResult = undefined
-    try {
-      scoreResult = await scoringService.recalculateAreaScore(areaId)
-    } catch {
-      // Handle demo/offline gracefully
-    }
+    const scoreResult = await scoringService.recalculateAreaScore(areaId)
 
     return { auditLog, scoreResult }
   }
@@ -186,11 +160,7 @@ export class AdminService {
     reason: string,
     areaName?: string,
   ): Promise<AdminAuditLog> {
-    try {
-      await firestoreService.updateReportModeration(reportId, 'flagged', reason)
-    } catch {
-      // Local fallback
-    }
+    await firestoreService.updateReportModeration(reportId, 'flagged', reason)
 
     return this.logAction(
       admin,
@@ -206,7 +176,7 @@ export class AdminService {
   }
 
   /**
-   * Remove inappropriate content where appropriate.
+   * Remove inappropriate content (sets rejected status in Firestore).
    */
   async removeReport(
     admin: AdminActor,
@@ -215,11 +185,7 @@ export class AdminService {
     reason: string,
     areaName?: string,
   ): Promise<{ auditLog: AdminAuditLog; scoreResult?: unknown }> {
-    try {
-      await firestoreService.updateReportModeration(reportId, 'rejected', reason)
-    } catch {
-      // Local fallback
-    }
+    await firestoreService.updateReportModeration(reportId, 'rejected', reason)
 
     const auditLog = await this.logAction(
       admin,
@@ -234,12 +200,7 @@ export class AdminService {
     )
 
     aiSafetyEngineService.invalidateCache(areaId)
-    let scoreResult = undefined
-    try {
-      scoreResult = await scoringService.recalculateAreaScore(areaId)
-    } catch {
-      // Offline fallback
-    }
+    const scoreResult = await scoringService.recalculateAreaScore(areaId)
 
     return { auditLog, scoreResult }
   }

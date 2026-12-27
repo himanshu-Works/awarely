@@ -40,7 +40,7 @@ const GEO_OPTIONS: PositionOptions = {
   // Fresh high-accuracy one-shot request (GPS / Wi-Fi triangulation).
   // Privacy is guaranteed by truncating coordinates to 3 decimals (~111m) before use.
   enableHighAccuracy: true,
-  timeout: 12_000,
+  timeout: 15_000,
   maximumAge: 0, // Never accept stale cached positions
 }
 

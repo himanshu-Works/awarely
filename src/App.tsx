@@ -3,6 +3,9 @@ import { Routes, Route, Navigate } from 'react-router-dom'
 import { AuthProvider } from '@/contexts/AuthContext'
 import { AreaProvider } from '@/contexts/AreaContext'
 import { ThemeProvider } from '@/contexts/ThemeContext'
+import { SafetyCheckInProvider } from '@/contexts/SafetyCheckInContext'
+import { EmergencyAssistanceProvider } from '@/contexts/EmergencyAssistanceContext'
+import { EmergencyAssistanceModal } from '@/components/emergency/EmergencyAssistanceModal'
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary'
 import { SplashScreen } from '@/components/splash/SplashScreen'
 import { ProtectedRoute } from '@/components/auth/ProtectedRoute'
@@ -71,7 +74,9 @@ export default function App() {
       <ThemeProvider>
         <AuthProvider>
           <AreaProvider>
-            {/* Startup Splash Screen: 1.5s subtle fade/scale with official logo */}
+            <SafetyCheckInProvider>
+              <EmergencyAssistanceProvider>
+                {/* Startup Splash Screen: 1.5s subtle fade/scale with official logo */}
             {showSplash && (
               <SplashScreen
                 durationMs={1500}
@@ -241,6 +246,9 @@ export default function App() {
             <Route path="*" element={<Navigate to="/404" replace />} />
           </Routes>
         </Suspense>
+                <EmergencyAssistanceModal />
+              </EmergencyAssistanceProvider>
+            </SafetyCheckInProvider>
           </AreaProvider>
         </AuthProvider>
       </ThemeProvider>

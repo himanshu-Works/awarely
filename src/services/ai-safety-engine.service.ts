@@ -47,7 +47,7 @@ export interface PromptTemplateDefinition {
   userPrompt: string
 }
 
-export const AI_ENGINE_MODEL_VERSION = 'gemini-1.5-flash'
+export const AI_ENGINE_MODEL_VERSION = 'community-deterministic-v1'
 
 // Prohibited terms for anti-hallucination verification
 const PROHIBITED_HALLUCINATION_TERMS = [
@@ -106,8 +106,11 @@ export const aiSafetyEngineService = {
    * Strips all PII, continuous locations, and raw user records.
    */
   prepareAggregatedPayload(area: Area, reports: Report[]): AggregatedInsightPayload {
+    // Exclude pending, rejected, archived, flagged, and demonstration reports strictly.
     const validReports = reports.filter(
-      (r) => !r.moderationStatus || r.moderationStatus === 'approved' || r.moderationStatus === 'pending',
+      (r) =>
+        r.isDemo !== true &&
+        (!r.moderationStatus || r.moderationStatus === 'approved'),
     )
 
     const now = Date.now()
@@ -326,7 +329,7 @@ Reported Observation Tags: ${
       freshnessText,
       confidenceLabel,
       comfortScore: payload.timeScores.day,
-      topObservations: topTags.length > 0 ? [topTags[0]] : ['Well-lit'],
+      topObservations: topTags.length > 0 ? [topTags[0]] : [],
     }
 
     const eveningSummary: TimeSlotSummary = {
@@ -337,7 +340,7 @@ Reported Observation Tags: ${
       freshnessText,
       confidenceLabel,
       comfortScore: payload.timeScores.evening,
-      topObservations: topTags.length > 1 ? [topTags[1]] : ['High foot traffic'],
+      topObservations: topTags.length > 1 ? [topTags[1]] : [],
     }
 
     const nightSummary: TimeSlotSummary = {
@@ -350,7 +353,7 @@ Reported Observation Tags: ${
       freshnessText,
       confidenceLabel,
       comfortScore: payload.timeScores.night,
-      topObservations: topTags.length > 0 ? [topTags[topTags.length - 1]] : ['Poor lighting'],
+      topObservations: topTags.length > 0 ? [topTags[topTags.length - 1]] : [],
     }
 
     const docResult: AreaSummaryDoc = {
@@ -364,6 +367,8 @@ Reported Observation Tags: ${
       generatedAt: Timestamp.now(),
       sourceReportCount: payload.reportCount,
       modelVersion: AI_ENGINE_MODEL_VERSION,
+      source: payload.reportCount < 5 ? 'limited' : 'community',
+      sourceLabel: payload.reportCount < 5 ? 'Limited community data' : 'Community data summary',
       day: daySummary,
       evening: eveningSummary,
       night: nightSummary,

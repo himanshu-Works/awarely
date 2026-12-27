@@ -17,6 +17,7 @@ import {
   type ScoringConfig,
 } from '@/utils/scoring'
 import type { AwarenessLevel } from '@/config/app.config'
+import type { Report } from '@/types/report'
 
 export interface RecalculationResult {
   areaId: string
@@ -24,52 +25,69 @@ export interface RecalculationResult {
   updatedAt: Timestamp
 }
 
+export function mapSafetyStateToAwareness(safetyState: AreaScoreResult['safetyState']): AwarenessLevel {
+  if (safetyState === 'higher-concern') return 'quiet'
+  if (safetyState === 'caution') return 'mixed'
+  if (safetyState === 'generally-positive') return 'active'
+  return 'unknown'
+}
+
 export const scoringService = {
   /**
-   * Recalculates safety score for an area from its community reports.
-   * Automates backend recalculation after approved reports change.
+   * Spark-compatible client-side display calculation from authorized approved reports.
+   * Never writes to Firestore and never requires Cloud Functions.
+   * Pending, rejected, flagged, archived, and demo reports are strictly excluded.
+   */
+  computeDisplayMetrics(
+    approvedReports: Report[],
+    referenceTimeMs: number = Date.now(),
+    config: ScoringConfig = DEFAULT_SCORING_CONFIG,
+  ): {
+    scoreResult: AreaScoreResult
+    awarenessLevel: AwarenessLevel
+    confidenceLevel: 'high' | 'moderate' | 'low'
+  } {
+    const scoreResult = calculateAreaSafetyScore(approvedReports, referenceTimeMs, config)
+    const confidenceLevel: 'high' | 'moderate' | 'low' =
+      scoreResult.confidence === 'medium' ? 'moderate' : scoreResult.confidence
+    return {
+      scoreResult,
+      awarenessLevel: mapSafetyStateToAwareness(scoreResult.safetyState),
+      confidenceLevel,
+    }
+  },
+
+  /**
+   * Recalculates safety score for an area from its APPROVED, non-demo community reports.
+   * Writes to areas/{areaId} — permitted exclusively for verified admins or Admin SDK.
    */
   async recalculateAreaScore(
     areaId: string,
     config: ScoringConfig = DEFAULT_SCORING_CONFIG,
   ): Promise<RecalculationResult> {
-    // 1. Fetch community reports for this area
-    const reports = await firestoreService.getReportsByArea(areaId, 100)
+    // 1. Fetch strictly approved, privacy-sanitized community reports for this area
+    const reports = await firestoreService.getPublicApprovedReportsByArea(areaId, 100)
 
     // 2. Run mathematical scoring engine
-    const scoreResult = calculateAreaSafetyScore(reports, Date.now(), config)
-
-    // 3. Map safety state to canonical awareness level ('active' | 'mixed' | 'quiet' | 'unknown')
-    let awarenessLevel: AwarenessLevel = 'quiet'
-    if (scoreResult.safetyState === 'higher-concern') {
-      awarenessLevel = 'quiet'
-    } else if (scoreResult.safetyState === 'caution') {
-      awarenessLevel = 'mixed'
-    } else if (scoreResult.safetyState === 'generally-positive') {
-      awarenessLevel = 'active'
-    } else {
-      awarenessLevel = 'unknown'
-    }
+    const { scoreResult, awarenessLevel, confidenceLevel } = this.computeDisplayMetrics(
+      reports,
+      Date.now(),
+      config,
+    )
 
     const now = Timestamp.now()
 
-    // 4. Update Area document in Firestore (only server/admin or Cloud Function can mutate computed scores)
-    try {
-      await firestoreService.updateAreaComputedScore(areaId, {
-        reportCount: scoreResult.reportCount,
-        overallScore: scoreResult.overallScore,
-        timeScores: scoreResult.timeScores,
-        confidence: scoreResult.confidence === 'medium' ? 'moderate' : scoreResult.confidence,
-        confidenceLevel: scoreResult.confidence === 'medium' ? 'moderate' : scoreResult.confidence,
-        awarenessLevel,
-        // Invalidate relevant AI summary cache
-        aiSummaryGeneratedAt: null,
-        updatedAt: now,
-      })
-    } catch (err) {
-      // In offline/demo mode, log notice
-      console.warn('[ScoringService] Firestore area update skipped (offline/demo):', err)
-    }
+    // 3. Update Area document in Firestore (strictly admin-only under Firestore Security Rules)
+    await firestoreService.updateAreaComputedScore(areaId, {
+      reportCount: scoreResult.reportCount,
+      overallScore: scoreResult.overallScore,
+      timeScores: scoreResult.timeScores,
+      confidence: confidenceLevel,
+      confidenceLevel,
+      awarenessLevel,
+      aiSummaryGeneratedAt: null,
+      updatedAt: now,
+    })
 
     return {
       areaId,

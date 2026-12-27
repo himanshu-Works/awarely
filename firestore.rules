@@ -8,23 +8,100 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isNonAnonymous() {
+      return isAuthenticated() &&
+        request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
     function isOwner(uid) {
       return isAuthenticated() && request.auth.uid == uid;
     }
 
+    // Trusted authorization strictly via verified Firebase Auth custom claims.
+    // Firestore profile fields are NEVER trusted for privilege elevation.
     function isAdmin() {
-      return isAuthenticated() && (
-        request.auth.token.role == 'admin' ||
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
-      );
+      return isAuthenticated() && request.auth.token.role == 'admin';
     }
 
     function isDev() {
       return isAuthenticated() && (
-        request.auth.token.role == 'dev' ||
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'dev' ||
-        isAdmin()
+        request.auth.token.role == 'dev' || isAdmin()
       );
+    }
+
+    function hasNoTrackingFields(data) {
+      return !data.keys().hasAny([
+        'route', 'locationHistory', 'exactCoordinates', 'gpsTrail',
+        'latitude', 'longitude', 'rawLat', 'rawLng', 'coords'
+      ]);
+    }
+
+    function isValidOpaqueReportId(reportId) {
+      return reportId is string &&
+        reportId.matches('^r_[a-f0-9]{16,64}$');
+    }
+
+    function isValidObservationTags(tags) {
+      return tags is list &&
+        tags.size() >= 1 &&
+        tags.size() <= 6 &&
+        tags.toSet().size() == tags.size() &&
+        tags.hasOnly([
+          'Poor lighting',
+          'Crowded',
+          'Isolated',
+          'Road blocked',
+          'Accident reported',
+          'Police presence',
+          'Felt uncomfortable',
+          'Well-lit',
+          'High foot traffic',
+          'Businesses open',
+          'Accident or disturbance',
+          'Felt comfortable',
+          'Low foot traffic',
+          'Area deserted'
+        ]);
+    }
+
+    function isValidReportCreate(reportId) {
+      let data = request.resource.data;
+      return isNonAnonymous() &&
+        isValidOpaqueReportId(reportId) &&
+        data.id == reportId &&
+        // Strict allowlist: reject unexpected, privileged, GPS, or base64 fields
+        data.keys().hasOnly([
+          'id', 'areaId', 'areaName', 'reporterUid', 'reporterRef',
+          'isAnonymous', 'rating', 'timeContext', 'tags', 'note',
+          'photoUrl', 'createdAt', 'submittedAt', 'expiresAt',
+          'moderationStatus', 'weight', 'platform', 'source'
+        ]) &&
+        hasNoTrackingFields(data) &&
+        data.areaId is string &&
+        data.areaId.size() >= 5 &&
+        data.areaId.size() <= 128 &&
+        data.areaId.matches('^area-[a-z0-9-]+$') &&
+        (!('areaName' in data) || data.areaName == null || (data.areaName is string && data.areaName.size() <= 160)) &&
+        // Authenticated ownership required (public DTO never exposes reporterUid)
+        data.reporterUid == request.auth.uid &&
+        data.reporterRef is string &&
+        data.reporterRef.size() >= 4 &&
+        data.reporterRef.size() <= 64 &&
+        data.isAnonymous is bool &&
+        data.rating is int &&
+        data.rating >= 1 &&
+        data.rating <= 5 &&
+        data.timeContext in ['day', 'evening', 'night'] &&
+        isValidObservationTags(data.tags) &&
+        (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 280)) &&
+        // Spark-compatible: cloud photo uploads disabled; never store base64 images or blobs
+        (!('photoUrl' in data) || data.photoUrl == null) &&
+        data.moderationStatus == 'pending' &&
+        data.weight == 1.0 &&
+        data.platform in ['web', 'android', 'ios'] &&
+        (!('source' in data) || data.source == 'community') &&
+        data.createdAt == request.time &&
+        (!('submittedAt' in data) || data.submittedAt == request.time);
     }
 
     // ── USERS: users/{uid} ──────────────────────────────────────────
@@ -33,12 +110,14 @@ service cloud.firestore {
       allow read: if isOwner(uid) || isAdmin();
 
       // 2. Users cannot modify another user's profile
-      // Privilege escalation guard: users CANNOT self-assign 'role'
+      // Privilege escalation guard: users CANNOT self-assign 'role' or elevated permissions
       allow create: if isOwner(uid) &&
-        (!request.resource.data.keys().hasAny(['role']) || request.resource.data.role == 'user');
+        (!request.resource.data.keys().hasAny(['role']) || request.resource.data.role == 'user') &&
+        !request.resource.data.keys().hasAny(['isAdmin', 'isDev', 'customClaims']);
 
-      allow update: if isOwner(uid) &&
-        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) || isAdmin());
+      allow update: if (isOwner(uid) &&
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isAdmin', 'isDev', 'customClaims'])) ||
+        isAdmin();
 
       allow delete: if isAdmin();
 
@@ -77,34 +156,80 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // ── REPORTS: reports/{reportId} ────────────────────────────────
+    // ── PRIVATE REPORTS: reports/{reportId} ────────────────────────
+    // Strictly private original reports containing reporter ownership and optional notes.
+    // Even after approval, ONLY the owner and verified admins may read this collection.
     match /reports/{reportId} {
-      // 9. Authenticated users can read reports for community context
-      allow read: if isAuthenticated();
+      allow read: if (isAuthenticated() && resource.data.reporterUid == request.auth.uid) ||
+        isAdmin();
 
-      // Report creation validation & integrity checks:
-      // - Must be authenticated
-      // - Must have valid areaId
-      // - Rating must be 1 to 5
-      // - moderationStatus MUST be 'pending' (client cannot self-approve)
-      // - weight MUST be 1.0 (client cannot artificially inflate influence)
-      // - Note character limit <= 280 chars
-      // - Max 10 tags
-      // - Cannot inject computed scores
-      allow create: if isAuthenticated() &&
-        request.resource.data.areaId is string &&
-        request.resource.data.areaId.size() > 0 &&
-        request.resource.data.rating is int &&
-        request.resource.data.rating >= 1 &&
-        request.resource.data.rating <= 5 &&
-        request.resource.data.moderationStatus == 'pending' &&
-        request.resource.data.weight == 1.0 &&
-        (!('note' in request.resource.data) || request.resource.data.note == null || request.resource.data.note.size() <= 280) &&
-        (!('tags' in request.resource.data) || request.resource.data.tags == null || request.resource.data.tags.size() <= 10) &&
-        !request.resource.data.keys().hasAny(['overallScore', 'confidence', 'isVerified']);
+      // Spark-compatible direct submission validated strictly by Firestore rules
+      allow create: if isValidReportCreate(reportId);
 
-      // Modifying or deleting reports is admin-only
-      allow update, delete: if isAdmin();
+      // Admin-only moderation with immutable original report fields and atomic publicReports sync.
+      // Duplicate approvals (approved -> approved), archived reapprovals, demo approvals,
+      // and admin self-approval (reporterUid == auth.uid) are strictly rejected.
+      allow update: if isAdmin() &&
+        hasNoTrackingFields(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'moderationStatus', 'moderationReason', 'moderatedAt'
+        ]) &&
+        request.resource.data.moderationStatus in ['pending', 'approved', 'rejected', 'flagged', 'archived'] &&
+        (
+          (
+            request.resource.data.moderationStatus == 'approved' &&
+            resource.data.moderationStatus in ['pending', 'rejected', 'flagged'] &&
+            resource.data.reporterUid != request.auth.uid &&
+            resource.data.get('isDemo', false) != true &&
+            existsAfter(/databases/$(database)/documents/publicReports/$(reportId))
+          ) ||
+          (
+            request.resource.data.moderationStatus != 'approved' &&
+            !existsAfter(/databases/$(database)/documents/publicReports/$(reportId))
+          )
+        );
+
+      // Admin-only delete; corresponding publicReport MUST be deleted atomically
+      allow delete: if isAdmin() &&
+        !existsAfter(/databases/$(database)/documents/publicReports/$(reportId));
+    }
+
+    // ── PUBLIC SANITIZED REPORTS: publicReports/{reportId} ─────────
+    // Publicly readable sanitized projection containing ZERO identifying data,
+    // ZERO notes, ZERO photos, and ZERO GPS coordinates.
+    // Written EXCLUSIVELY by verified admins in an atomic batch matching reports/{reportId}.
+    match /publicReports/{reportId} {
+      allow read: if resource == null || resource.data.moderationStatus == 'approved';
+
+      allow create: if isAdmin() &&
+        isValidOpaqueReportId(reportId) &&
+        !exists(/databases/$(database)/documents/publicReports/$(reportId)) &&
+        request.resource.data.keys().hasOnly([
+          'areaId', 'rating', 'tags', 'timeContext', 'createdAt', 'moderationStatus'
+        ]) &&
+        request.resource.data.keys().hasAll([
+          'areaId', 'rating', 'tags', 'timeContext', 'createdAt', 'moderationStatus'
+        ]) &&
+        isValidObservationTags(request.resource.data.tags) &&
+        request.resource.data.moderationStatus == 'approved' &&
+        existsAfter(/databases/$(database)/documents/reports/$(reportId)) &&
+        getAfter(/databases/$(database)/documents/reports/$(reportId)).data.moderationStatus == 'approved' &&
+        getAfter(/databases/$(database)/documents/reports/$(reportId)).data.reporterUid != request.auth.uid &&
+        getAfter(/databases/$(database)/documents/reports/$(reportId)).data.get('isDemo', false) != true &&
+        request.resource.data.areaId == getAfter(/databases/$(database)/documents/reports/$(reportId)).data.areaId &&
+        request.resource.data.rating == getAfter(/databases/$(database)/documents/reports/$(reportId)).data.rating &&
+        request.resource.data.tags == getAfter(/databases/$(database)/documents/reports/$(reportId)).data.tags &&
+        request.resource.data.timeContext == getAfter(/databases/$(database)/documents/reports/$(reportId)).data.timeContext &&
+        request.resource.data.createdAt == getAfter(/databases/$(database)/documents/reports/$(reportId)).data.createdAt;
+
+      // Published sanitized reports are immutable; revoke/delete and re-approve instead
+      allow update: if false;
+
+      // Deleting a public report requires the private report to be deleted or non-approved atomically
+      allow delete: if isAdmin() && (
+        !existsAfter(/databases/$(database)/documents/reports/$(reportId)) ||
+        getAfter(/databases/$(database)/documents/reports/$(reportId)).data.moderationStatus != 'approved'
+      );
     }
 
     // ── SAFETY EVENTS: safetyEvents/{eventId} ──────────────────────
@@ -120,8 +245,11 @@ service cloud.firestore {
         request.resource.data.uid == request.auth.uid &&
         !request.resource.data.keys().hasAny(['route', 'locationHistory', 'exactCoordinates', 'gpsTrail']);
 
-      // Event owner can update resolution reason
-      allow update: if isAuthenticated() && resource.data.uid == request.auth.uid;
+      // Event owner can update status/resolution fields only (no uid spoofing or tracking fields)
+      allow update: if isAuthenticated() &&
+        resource.data.uid == request.auth.uid &&
+        request.resource.data.uid == resource.data.uid &&
+        hasNoTrackingFields(request.resource.data);
       allow delete: if isAdmin();
     }
 

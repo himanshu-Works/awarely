@@ -246,6 +246,7 @@ describe('Awarely Developer Tools & Zone Simulation', () => {
           platform: 'web',
           isAnonymous: false,
           isDemo: false,
+          moderationStatus: 'approved',
         },
         {
           id: 'rep-2',
@@ -259,6 +260,7 @@ describe('Awarely Developer Tools & Zone Simulation', () => {
           platform: 'web',
           isAnonymous: false,
           isDemo: false,
+          moderationStatus: 'approved',
         },
       ]
 

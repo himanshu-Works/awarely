@@ -26,10 +26,13 @@ import {
   type Functions,
 } from 'firebase/functions'
 import { getMessaging, type Messaging } from 'firebase/messaging'
+import type { AppCheck } from 'firebase/app-check'
 import { firebaseConfig } from '@/config/firebase.config'
+import { initAppCheck } from '@/firebase/app-check'
 
 // ── Singleton Firebase app ───────────────────────────────────────────
 let app: FirebaseApp
+let appCheck: AppCheck | null = null
 let auth: Auth
 let db: Firestore
 let storage: FirebaseStorage
@@ -43,6 +46,10 @@ function initFirebase() {
   } else {
     app = initializeApp(firebaseConfig)
   }
+
+  // Initialize App Check before instantiating other Firebase services.
+  // Debug mode activates strictly on localhost during non-test DEV browser runs.
+  appCheck = initAppCheck(app)
 
   auth = getAuth(app)
   db = getFirestore(app)
@@ -75,4 +82,4 @@ function initFirebase() {
 
 initFirebase()
 
-export { app, auth, db, storage, functions, messaging }
+export { app, appCheck, auth, db, storage, functions, messaging }

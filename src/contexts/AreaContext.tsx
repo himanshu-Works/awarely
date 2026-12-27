@@ -3,6 +3,7 @@ import {
   useContext,
   useState,
   useEffect,
+  useRef,
   type ReactNode,
 } from 'react'
 import { SEED_AREAS } from '@/data/seedAreas'
@@ -14,7 +15,10 @@ import { toFirestoreTimestamp } from '@/utils/date'
 import { feedbackService, type FeedbackSubmissionResult } from '@/services/feedback.service'
 import { geocodingService } from '@/services/geocoding.service'
 import { firestoreService } from '@/services/firestore.service'
-import { locationAwarenessService } from '@/services/location-awareness.service'
+import {
+  locationAwarenessService,
+  calculateDistanceMeters,
+} from '@/services/location-awareness.service'
 
 interface AreaContextValue {
   areas: Area[]
@@ -57,16 +61,156 @@ interface AreaContextValue {
   clearLocationDiagnostic: () => void
 }
 
+export type DisplacementStage =
+  | 'none'
+  | 'privacy_rounding'
+  | 'request_transform'
+  | 'provider_feature_offset'
+  | 'area_centre_offset'
+  | 'marker_mismatch'
+
+export interface LocationDisplacementReport {
+  roundingDisplacementMeters: number
+  requestDisplacementMeters: number
+  geoapifyReturnedDisplacementMeters: number | null
+  areaCentreDisplacementMeters: number | null
+  markerDisplacementMeters: number
+  displacementStage: DisplacementStage
+}
+
 export interface LocationDiagnostic {
-  browserCoords: { lat: number; lng: number } | null
   accuracyMeters: number | null
-  positionTimestamp: string | null
   requestAgeSeconds: number | null
-  privacyTruncatedCoords: { lat: number; lng: number } | null
-  reverseGeocodeResult: string | null
-  canonicalArea: string | null
-  resolutionSource: string | null
+  geocodingProvider: string | null
+  providerStatus: string | null
+  resultType: string | null
+  selectedComponent: string | null
+  providerDistanceMeters: number | null
+  rankConfidence: number | null
+  availableComponents: string[]
+  resolvedLocality: string | null
+  resolvedCity: string | null
   fallbackUsed: boolean
+  approximateWarning: string | null
+  displacement: LocationDisplacementReport | null
+}
+
+/**
+ * Pure helper that compares transient coordinates using the Haversine formula
+ * and returns ONLY distances in metres and the detected displacement stage.
+ * Never logs, stores, or returns raw coordinates.
+ */
+export function computeLocationDisplacementReport(params: {
+  originalCoords: { lat: number; lng: number }
+  roundedCoords: { lat: number; lng: number }
+  requestCoords: { lat: number; lng: number }
+  returnedFeatureCoords: { lat: number; lng: number } | null
+  areaCentreCoords: { lat: number; lng: number } | null
+  markerCoords: { lat: number; lng: number }
+  providerDistanceMeters?: number | null
+}): LocationDisplacementReport {
+  const {
+    originalCoords,
+    roundedCoords,
+    requestCoords,
+    returnedFeatureCoords,
+    areaCentreCoords,
+    markerCoords,
+    providerDistanceMeters,
+  } = params
+
+  const roundingDisplacementMeters = Math.round(
+    calculateDistanceMeters(
+      originalCoords.lat,
+      originalCoords.lng,
+      roundedCoords.lat,
+      roundedCoords.lng,
+    ),
+  )
+  const requestDisplacementMeters = Math.round(
+    calculateDistanceMeters(
+      roundedCoords.lat,
+      roundedCoords.lng,
+      requestCoords.lat,
+      requestCoords.lng,
+    ),
+  )
+  const geoapifyReturnedDisplacementMeters = returnedFeatureCoords
+    ? Math.round(
+        calculateDistanceMeters(
+          roundedCoords.lat,
+          roundedCoords.lng,
+          returnedFeatureCoords.lat,
+          returnedFeatureCoords.lng,
+        ),
+      )
+    : null
+  const areaCentreDisplacementMeters = areaCentreCoords
+    ? Math.round(
+        calculateDistanceMeters(
+          roundedCoords.lat,
+          roundedCoords.lng,
+          areaCentreCoords.lat,
+          areaCentreCoords.lng,
+        ),
+      )
+    : null
+  const markerDisplacementMeters = Math.round(
+    calculateDistanceMeters(
+      originalCoords.lat,
+      originalCoords.lng,
+      markerCoords.lat,
+      markerCoords.lng,
+    ),
+  )
+
+  let displacementStage: DisplacementStage = 'none'
+  if (roundingDisplacementMeters > 150) {
+    displacementStage = 'privacy_rounding'
+  } else if (requestDisplacementMeters > 1) {
+    displacementStage = 'request_transform'
+  } else if (Math.abs(markerDisplacementMeters - roundingDisplacementMeters) > 1) {
+    displacementStage = 'marker_mismatch'
+  } else if (
+    (geoapifyReturnedDisplacementMeters !== null && geoapifyReturnedDisplacementMeters > 1500) ||
+    (typeof providerDistanceMeters === 'number' && providerDistanceMeters > 1500)
+  ) {
+    displacementStage = 'provider_feature_offset'
+  } else if (areaCentreDisplacementMeters !== null && areaCentreDisplacementMeters > 2500) {
+    displacementStage = 'area_centre_offset'
+  }
+
+  return {
+    roundingDisplacementMeters,
+    requestDisplacementMeters,
+    geoapifyReturnedDisplacementMeters,
+    areaCentreDisplacementMeters,
+    markerDisplacementMeters,
+    displacementStage,
+  }
+}
+
+function getAreaCentreCoords(area: Area): { lat: number; lng: number } | null {
+  if (
+    area.center &&
+    typeof area.center.latitude === 'number' &&
+    typeof area.center.longitude === 'number' &&
+    (area.center.latitude !== 0 || area.center.longitude !== 0)
+  ) {
+    return { lat: area.center.latitude, lng: area.center.longitude }
+  }
+  if (
+    area.bounds?.southWest &&
+    area.bounds?.northEast &&
+    (area.bounds.southWest.latitude !== 0 || area.bounds.southWest.longitude !== 0) &&
+    (area.bounds.northEast.latitude !== 0 || area.bounds.northEast.longitude !== 0)
+  ) {
+    return {
+      lat: (area.bounds.southWest.latitude + area.bounds.northEast.latitude) / 2,
+      lng: (area.bounds.southWest.longitude + area.bounds.northEast.longitude) / 2,
+    }
+  }
+  return null
 }
 
 const AreaContext = createContext<AreaContextValue | undefined>(undefined)
@@ -114,7 +258,17 @@ export function AreaProvider({ children }: { children: ReactNode }) {
 
   function selectAreaById(id: string) {
     const found = areas.find((a) => a.id === id)
-    if (found) setSelectedArea(found)
+    if (found) {
+      locationRequestIdRef.current++
+      setIsLocating(false)
+      setSelectedArea(found)
+    }
+  }
+
+  function selectAreaManually(area: Area | null) {
+    locationRequestIdRef.current++
+    setIsLocating(false)
+    setSelectedArea(area)
   }
 
   async function addUserReport(payload: {
@@ -144,7 +298,8 @@ export function AreaProvider({ children }: { children: ReactNode }) {
 
     const normalizedTags = payload.tags || payload.observations || []
 
-    // Execute through the feedback service moderation & score recomputation pipeline
+    // Execute through the Spark-compatible feedback pipeline.
+    // Throws explicitly if unauthenticated, anonymous, invalid, duplicate, or Firestore write fails.
     const result = await feedbackService.submitReport(
       {
         areaId: payload.areaId,
@@ -177,66 +332,21 @@ export function AreaProvider({ children }: { children: ReactNode }) {
       note: payload.note || null,
       timeContext: normalizedTimeContext,
       visitTime: normalizedTimeContext,
-      photoRef: payload.photoUrl || null,
-      photoUrl: payload.photoUrl || null,
+      photoRef: null,
+      photoUrl: null,
       createdAt: now,
       submittedAt: now,
       expiresAt: Timestamp.fromMillis(Date.now() + 90 * 86400000),
-      moderationStatus: result.moderationStatus, // 'pending'
+      moderationStatus: 'pending',
       weight: 1.0,
       platform: 'web',
+      source: 'community',
     }
 
+    // Track ONLY the user's confirmed pending submission locally.
+    // Pending reports MUST NEVER alter public area scores, report counts, or awareness levels
+    // until approved by an authorized administrator.
     setUserReports((prev) => [newReport, ...prev])
-
-    // Update aggregated scores from the recomputed pipeline metrics
-    const { recomputedMetrics } = result
-    setAreas((prev) =>
-      prev.map((a) => {
-        if (a.id === payload.areaId) {
-          const newTopObs = Array.from(
-            new Set([...normalizedTags, ...a.topObservations]),
-          ).slice(0, 5)
-
-          return {
-            ...a,
-            reportCount: recomputedMetrics.reportCount,
-            recentReportCount: a.recentReportCount + 1,
-            overallScore: recomputedMetrics.overallScore,
-            timeScores: recomputedMetrics.timeScores,
-            confidence: recomputedMetrics.confidence,
-            confidenceLevel: recomputedMetrics.confidence,
-            latestReportAt: now,
-            lastReportAt: now,
-            topObservations: newTopObs,
-            awarenessLevel: a.awarenessLevel === 'unknown' ? 'active' : a.awarenessLevel,
-            // Invalidate relevant AI summary cache
-            aiSummaryGeneratedAt: null,
-          }
-        }
-        return a
-      }),
-    )
-
-    // Update selectedArea if it matches
-    setSelectedArea((prev) => {
-      if (!prev || prev.id !== payload.areaId) return prev
-      return {
-        ...prev,
-        reportCount: recomputedMetrics.reportCount,
-        recentReportCount: prev.recentReportCount + 1,
-        overallScore: recomputedMetrics.overallScore,
-        timeScores: recomputedMetrics.timeScores,
-        confidence: recomputedMetrics.confidence,
-        confidenceLevel: recomputedMetrics.confidence,
-        latestReportAt: now,
-        lastReportAt: now,
-        topObservations: Array.from(
-          new Set([...normalizedTags, ...prev.topObservations]),
-        ).slice(0, 5),
-        aiSummaryGeneratedAt: null,
-      }
-    })
 
     return result
   }
@@ -254,6 +364,8 @@ export function AreaProvider({ children }: { children: ReactNode }) {
   const [currentLocationNotice, setCurrentLocationNotice] = useState<string | null>(null)
   const [currentLocationError, setCurrentLocationError] = useState<string | null>(null)
   const [locationDiagnostic, setLocationDiagnostic] = useState<LocationDiagnostic | null>(null)
+  // Monotonic token to prevent older async Near Me calls from overwriting newer results or manual search
+  const locationRequestIdRef = useRef(0)
 
   function clearCurrentLocationNotice() {
     setCurrentLocationNotice(null)
@@ -267,12 +379,27 @@ export function AreaProvider({ children }: { children: ReactNode }) {
     setLocationDiagnostic(null)
   }
 
+  function applyResolvedArea(area: Area, notice?: string) {
+    setAreas((prev) => {
+      const exists = prev.some((a) => a.id === area.id)
+      if (exists) {
+        return prev.map((a) => (a.id === area.id ? area : a))
+      }
+      return [area, ...prev]
+    })
+    setSelectedArea(area)
+    if (notice) {
+      setLastElevationNotice(notice)
+    }
+  }
+
   async function requestCurrentLocation(): Promise<boolean> {
     if (typeof window === 'undefined' || !('geolocation' in navigator)) {
       setCurrentLocationError("Current-location detection isn't supported by this browser.")
       return false
     }
 
+    const requestId = ++locationRequestIdRef.current
     setIsLocating(true)
     setCurrentLocationError(null)
     const requestStartTime = Date.now()
@@ -280,21 +407,111 @@ export function AreaProvider({ children }: { children: ReactNode }) {
     return new Promise((resolve) => {
       navigator.geolocation.getCurrentPosition(
         async (pos) => {
+          // Ignore stale geolocation callbacks superseded by newer requests or manual selection
+          if (requestId !== locationRequestIdRef.current) {
+            resolve(false)
+            return
+          }
+
           try {
             const rawLat = pos.coords.latitude
             const rawLng = pos.coords.longitude
             const accuracy = pos.coords.accuracy
-            const posTimestamp = pos.timestamp ? new Date(pos.timestamp).toISOString() : new Date().toISOString()
-            const requestAgeSec = Math.round((Date.now() - (pos.timestamp || requestStartTime)) / 1000)
+            // Transient in-memory original position (never logged, persisted, or displayed)
+            const originalCoords = { lat: rawLat, lng: rawLng }
+            const requestAgeSec = Math.max(
+              0,
+              Math.round((Date.now() - (pos.timestamp || requestStartTime)) / 1000),
+            )
 
-            // Privacy precision: truncate to 3 decimal places (~111m)
+            // Privacy precision: truncate to 3 decimal places (~111m) BEFORE external transmission
             const coarseLat = Math.round(rawLat * 1000) / 1000
             const coarseLng = Math.round(rawLng * 1000) / 1000
-            setCoarseLocation({ lat: coarseLat, lng: coarseLng })
+            const roundedCoords = { lat: coarseLat, lng: coarseLng }
+            // Device marker ALWAYS uses the privacy-rounded browser coordinates
+            const markerCoords = { lat: coarseLat, lng: coarseLng }
 
-            // Reverse geocode coarse coordinates to human-readable geographic area
-            const suggestion = await geocodingService.reverseGeocode(coarseLat, coarseLng)
+            // Reverse geocode coarse coordinates to geographic area (never establishments)
+            const reverseDiag = await geocodingService.reverseGeocodeWithDiagnostics(coarseLat, coarseLng)
+            const suggestion = reverseDiag.suggestion
+
+            // Re-check staleness after async reverse geocode completes
+            if (requestId !== locationRequestIdRef.current) {
+              resolve(false)
+              return
+            }
+
+            const isLowAccuracy = typeof accuracy === 'number' && accuracy > 1500
+            const isModerateUncertainty = typeof accuracy === 'number' && accuracy > 250 && accuracy <= 1500
+            const accuracyLabel =
+              accuracy >= 1000 ? `${(accuracy / 1000).toFixed(1)} km` : `${Math.round(accuracy)} m`
+
+            const isCatalogMatch =
+              suggestion.placeId?.startsWith('cat-') ||
+              suggestion.placeId?.startsWith('rev-cat-') ||
+              false
+            const isSeedMatch = suggestion.placeId?.startsWith('area-') || false
+            const isGlobalSynthesis = suggestion.placeId?.startsWith('rev-global-') || false
+
+            const fallbackUsed =
+              typeof suggestion.fallbackUsed === 'boolean'
+                ? suggestion.fallbackUsed
+                : (isSeedMatch || isCatalogMatch || isGlobalSynthesis)
+
+            const isUnresolved = isGlobalSynthesis
+            const isApproximateArea = Boolean(suggestion.isApproximateArea)
+
+            let approximateWarning: string | null = null
+            if (isLowAccuracy) {
+              approximateWarning = `Browser accuracy is low (~${accuracyLabel}); nearby area boundaries may be uncertain.`
+            } else if (isApproximateArea) {
+              approximateWarning = 'Only city-level or broad administrative information was available.'
+            } else if (isModerateUncertainty) {
+              approximateWarning = `Moderate accuracy (~${accuracyLabel}); location near area boundaries may be approximate.`
+            }
+
+            // If reliable geographic resolution is unavailable, fail honestly without
+            // replacing selectedArea with synthetic coordinates or firing location alerts.
+            if (isUnresolved) {
+              const unresolvedDisplacement = computeLocationDisplacementReport({
+                originalCoords,
+                roundedCoords,
+                requestCoords: reverseDiag.requestCoords,
+                returnedFeatureCoords: reverseDiag.returnedFeatureCoords,
+                areaCentreCoords: null,
+                markerCoords,
+                providerDistanceMeters: reverseDiag.providerDistanceMeters,
+              })
+              setLocationDiagnostic({
+                accuracyMeters: Math.round(accuracy),
+                requestAgeSeconds: requestAgeSec,
+                geocodingProvider: suggestion.geocodingProvider || 'None',
+                providerStatus: suggestion.providerStatus || 'UNRESOLVED',
+                resultType: suggestion.geoapifyResultType || 'none',
+                selectedComponent: suggestion.selectedComponent || 'unresolved',
+                providerDistanceMeters: reverseDiag.providerDistanceMeters,
+                rankConfidence: reverseDiag.rankConfidence,
+                availableComponents: reverseDiag.availableComponents,
+                resolvedLocality: null,
+                resolvedCity: null,
+                fallbackUsed: true,
+                approximateWarning: approximateWarning || 'Reliable locality could not be resolved.',
+                displacement: unresolvedDisplacement,
+              })
+              setCurrentLocationNotice(null)
+              setCurrentLocationError(
+                'Unable to determine a reliable locality for your current location. Please retry or select an area manually.',
+              )
+              resolve(false)
+              return
+            }
+
             const resolved = await geocodingService.resolveArea(suggestion)
+
+            if (requestId !== locationRequestIdRef.current) {
+              resolve(false)
+              return
+            }
 
             // Sync with Firestore if existing area document is present
             let finalArea = resolved.area
@@ -305,81 +522,100 @@ export function AreaProvider({ children }: { children: ReactNode }) {
               }
             } catch {}
 
-            addOrSelectArea(finalArea, resolved.elevationNotice)
-            setSelectedArea(finalArea)
+            if (requestId !== locationRequestIdRef.current) {
+              resolve(false)
+              return
+            }
 
-            // Feed genuine coordinates into location awareness alert pipeline
-            locationAwarenessService.processLocationUpdate(
-              { latitude: coarseLat, longitude: coarseLng },
-              areas,
-              Date.now(),
-            )
+            // Device marker ALWAYS reflects the privacy-rounded browser position,
+            // never coordinates from a nearby business or establishment.
+            setCoarseLocation(markerCoords)
+            applyResolvedArea(finalArea, resolved.elevationNotice)
 
-            // Low-accuracy location handling:
-            // Do not silently present a false sense of precision if accuracy radius is large
-            const isLowAccuracy = accuracy > 1500
-            const accuracyLabel = accuracy >= 1000 ? `${(accuracy / 1000).toFixed(1)} km` : `${Math.round(accuracy)} m`
+            // Compute transient Haversine displacements (stored strictly as metres, no coords)
+            const displacement = computeLocationDisplacementReport({
+              originalCoords,
+              roundedCoords,
+              requestCoords: reverseDiag.requestCoords,
+              returnedFeatureCoords: reverseDiag.returnedFeatureCoords,
+              areaCentreCoords: getAreaCentreCoords(finalArea),
+              markerCoords,
+              providerDistanceMeters: reverseDiag.providerDistanceMeters,
+            })
 
+            // Do not trigger safety-circle / area-entry alerts on uncertain or fallback locations
+            if (!isLowAccuracy && !fallbackUsed && !isApproximateArea) {
+              locationAwarenessService.processLocationUpdate(
+                { latitude: coarseLat, longitude: coarseLng },
+                areas,
+                Date.now(),
+              )
+            }
+
+            // Single, clean notification (UI renders without duplicating "Current Area:")
             if (isLowAccuracy) {
-              setCurrentLocationNotice(`Approximate location — accuracy about ${accuracyLabel}`)
+              setCurrentLocationNotice(
+                `Approximate location — ${finalArea.city} (accuracy about ${accuracyLabel})`,
+              )
+            } else if (isApproximateArea) {
+              setCurrentLocationNotice(
+                `Approximate location — ${finalArea.city} (city-level only, accuracy about ${accuracyLabel})`,
+              )
+            } else if (isModerateUncertainty) {
+              setCurrentLocationNotice(
+                `Current area: ${finalArea.name}, ${finalArea.city} (approximate, ±${accuracyLabel})`,
+              )
             } else {
               setCurrentLocationNotice(`Current area: ${finalArea.name}, ${finalArea.city}`)
             }
             setCurrentLocationError(null)
 
-            // Determine diagnostic resolution details (transient in-memory only)
-            const isCatalogMatch =
-              suggestion.placeId?.startsWith('cat-') ||
-              suggestion.placeId?.startsWith('rev-cat-') ||
-              false
-            const isSeedMatch = suggestion.placeId?.startsWith('area-') || false
-            const isGlobalSynthesis = suggestion.placeId?.startsWith('rev-global-') || false
-
-            let sourceStr = suggestion.resolutionSource
-            if (!sourceStr) {
-              if (isSeedMatch) {
-                sourceStr = 'Curated Seed Area (Geographic Bounds)'
-              } else if (isCatalogMatch) {
-                sourceStr = 'Local Catalog Boundary Match'
-              } else if (isGlobalSynthesis) {
-                sourceStr = 'Dynamic Geographic Locality Synthesis'
-              } else {
-                sourceStr = 'Google Geocoder (Browser Reverse Geocode)'
-              }
-            }
-
-            // Fallback is TRUE if resolved by seed bounds, catalog match, or dynamic synthesis
-            // Fallback is FALSE strictly for genuine Google Geocoder resolution
-            const fallbackUsed =
-              typeof suggestion.fallbackUsed === 'boolean'
-                ? suggestion.fallbackUsed
-                : (isSeedMatch || isCatalogMatch || isGlobalSynthesis)
+            const providerName =
+              suggestion.geocodingProvider ||
+              (isSeedMatch
+                ? 'Local Seed Catalog'
+                : isCatalogMatch
+                  ? 'Local Search Catalog'
+                  : 'Geoapify')
 
             setLocationDiagnostic({
-              browserCoords: {
-                lat: Math.round(rawLat * 10000) / 10000,
-                lng: Math.round(rawLng * 10000) / 10000,
-              },
               accuracyMeters: Math.round(accuracy),
-              positionTimestamp: posTimestamp,
-              requestAgeSeconds: Math.max(0, requestAgeSec),
-              privacyTruncatedCoords: { lat: coarseLat, lng: coarseLng },
-              reverseGeocodeResult: `${suggestion.mainText}, ${suggestion.secondaryText}`,
-              canonicalArea: `${finalArea.name}, ${finalArea.city}`,
-              resolutionSource: sourceStr,
+              requestAgeSeconds: requestAgeSec,
+              geocodingProvider: providerName,
+              providerStatus: suggestion.providerStatus || (fallbackUsed ? 'FALLBACK' : 'OK'),
+              resultType: suggestion.geoapifyResultType || suggestion.areaType || null,
+              selectedComponent: suggestion.selectedComponent || null,
+              providerDistanceMeters: reverseDiag.providerDistanceMeters,
+              rankConfidence: reverseDiag.rankConfidence,
+              availableComponents: reverseDiag.availableComponents,
+              resolvedLocality: suggestion.resolvedLocality || finalArea.name,
+              resolvedCity: suggestion.resolvedCity || finalArea.city,
               fallbackUsed,
+              approximateWarning,
+              displacement,
             })
 
             resolve(true)
           } catch (err: any) {
-            console.error('[Awarely] Failed to resolve current location area:', err)
+            if (requestId !== locationRequestIdRef.current) {
+              resolve(false)
+              return
+            }
+            console.error('[Awarely] Failed to resolve current location area:', err?.message || err)
+            setCurrentLocationNotice(null)
             setCurrentLocationError('Current location could not be determined. Try again.')
             resolve(false)
           } finally {
-            setIsLocating(false)
+            if (requestId === locationRequestIdRef.current) {
+              setIsLocating(false)
+            }
           }
         },
         (err) => {
+          if (requestId !== locationRequestIdRef.current) {
+            resolve(false)
+            return
+          }
           setIsLocating(false)
           setCurrentLocationNotice(null)
           if (err.code === 1) {
@@ -395,7 +631,7 @@ export function AreaProvider({ children }: { children: ReactNode }) {
         },
         {
           enableHighAccuracy: true,
-          timeout: 12000,
+          timeout: 15000,
           maximumAge: 0,
         },
       )
@@ -409,17 +645,10 @@ export function AreaProvider({ children }: { children: ReactNode }) {
   const [lastElevationNotice, setLastElevationNotice] = useState<string | null>(null)
 
   function addOrSelectArea(area: Area, notice?: string) {
-    setAreas((prev) => {
-      const exists = prev.some((a) => a.id === area.id)
-      if (exists) {
-        return prev.map((a) => (a.id === area.id ? area : a))
-      }
-      return [area, ...prev]
-    })
-    setSelectedArea(area)
-    if (notice) {
-      setLastElevationNotice(notice)
-    }
+    // Supersede any in-flight Near Me request so it cannot overwrite manual search selection
+    locationRequestIdRef.current++
+    setIsLocating(false)
+    applyResolvedArea(area, notice)
   }
 
   function clearElevationNotice() {
@@ -442,7 +671,7 @@ export function AreaProvider({ children }: { children: ReactNode }) {
       value={{
         areas,
         selectedArea,
-        setSelectedArea,
+        setSelectedArea: selectAreaManually,
         selectAreaById,
         userReports,
         addUserReport,

@@ -12,8 +12,10 @@ import {
   CheckCircle2,
   Smartphone,
   ShieldCheck,
+  ShieldAlert,
 } from 'lucide-react'
 import { useArea } from '@/contexts/AreaContext'
+import { useEmergencyAssistance } from '@/contexts/EmergencyAssistanceContext'
 import { Button } from '@/components/design-system/Button'
 import { EmptyState } from '@/components/design-system/EmptyState'
 import { Card } from '@/components/design-system/Card'
@@ -22,6 +24,7 @@ import type { SafetyAwarenessAlert } from '@/types/location-awareness'
 
 export function AlertsPage() {
   const { areas, selectedArea } = useArea()
+  const { openEmergencyPanel } = useEmergencyAssistance()
   const [activeTab, setActiveTab] = useState<'area' | 'circle'>('area')
 
   // Alert preferences state
@@ -132,9 +135,19 @@ export function AlertsPage() {
           </p>
         </div>
 
-        {/* Global Alert Toggle */}
-        <button
-          onClick={handleToggleAlerts}
+        {/* Global Alert Toggle + Emergency Assistance */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => openEmergencyPanel()}
+            className="flex items-center gap-1.5 rounded-xl bg-rose-600 border border-rose-500 px-3.5 py-2 text-xs font-bold text-white hover:bg-rose-700 transition shadow-sm"
+          >
+            <ShieldAlert className="h-4 w-4" />
+            <span>I Feel Unsafe</span>
+          </button>
+
+          <button
+            onClick={handleToggleAlerts}
           className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
             prefs.alertsEnabled
               ? 'border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300'
@@ -143,7 +156,8 @@ export function AlertsPage() {
         >
           {prefs.alertsEnabled ? <BellRing className="h-4 w-4" /> : <BellOff className="h-4 w-4" />}
           <span>{prefs.alertsEnabled ? 'Location Alerts Active' : 'Alerts Disabled'}</span>
-        </button>
+          </button>
+        </div>
       </div>
 
       {/* ── Foreground Safety Awareness Controller ───────────────────── */}

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, lazy, Suspense } from 'react'
 import {
   Terminal,
   Shield,
@@ -34,6 +34,23 @@ import { aiSafetyEngineService } from '@/services/ai-safety-engine.service'
 import { locationAwarenessService } from '@/services/location-awareness.service'
 import type { UserRole } from '@/types/user'
 import type { Report } from '@/types/report'
+
+// Dev-only Gemini diagnostics panel (excluded completely from production bundles).
+const DevGeminiDiagnosticsPanel = import.meta.env.DEV
+  ? lazy(() =>
+      import('@/components/dev/GeminiDiagnosticsPanel').then((m) => ({
+        default: m.GeminiDiagnosticsPanel,
+      })),
+    )
+  : null
+
+const DevSafetyCircleDiagnosticsPanel = import.meta.env.DEV
+  ? lazy(() =>
+      import('@/components/dev/SafetyCircleDiagnosticsPanel').then((m) => ({
+        default: m.SafetyCircleDiagnosticsPanel,
+      })),
+    )
+  : null
 
 export function DevToolsPage() {
   const { role, isDev, isAdmin, refreshProfile } = useAuth()
@@ -476,65 +493,59 @@ export function DevToolsPage() {
 
         {locationDiagnostic ? (
           <div className="space-y-4">
-            {/* Grid of Key Diagnostic Properties */}
+            {/* Grid of Privacy-Safe Diagnostic Properties (No raw coordinates or full addresses) */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {/* 1. Browser Location */}
+              {/* 1. Browser Accuracy */}
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 space-y-1">
                 <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
-                  Browser Location (Raw Debug)
+                  Browser Accuracy
                 </span>
                 <div className="text-sm font-bold font-mono text-[var(--foreground)]">
-                  {locationDiagnostic.browserCoords
-                    ? `${locationDiagnostic.browserCoords.lat.toFixed(4)}, ${locationDiagnostic.browserCoords.lng.toFixed(4)}`
-                    : 'N/A'}
+                  {locationDiagnostic.accuracyMeters !== null ? `±${locationDiagnostic.accuracyMeters} m` : 'N/A'}
                 </div>
                 <div className="text-[10px] text-cyan-600 dark:text-cyan-400">
-                  Accuracy: ±{locationDiagnostic.accuracyMeters !== null ? `${locationDiagnostic.accuracyMeters} m` : 'N/A'}
-                </div>
-              </div>
-
-              {/* 2. Position Timestamp & Age */}
-              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 space-y-1">
-                <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
-                  Position Timestamp & Age
-                </span>
-                <div className="text-sm font-bold font-mono text-[var(--foreground)] truncate">
-                  {locationDiagnostic.positionTimestamp
-                    ? new Date(locationDiagnostic.positionTimestamp).toLocaleTimeString()
-                    : 'N/A'}
-                </div>
-                <div className="text-[10px] text-amber-600 dark:text-amber-400">
                   Request Age: {locationDiagnostic.requestAgeSeconds !== null ? `${locationDiagnostic.requestAgeSeconds}s` : 'N/A'} (maximumAge: 0)
                 </div>
               </div>
 
-              {/* 3. Privacy Truncated */}
+              {/* 2. Geocoding Provider & Status */}
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 space-y-1">
                 <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
-                  Privacy-Truncated (~111m)
+                  Geocoding Provider
                 </span>
-                <div className="text-sm font-bold font-mono text-emerald-600 dark:text-emerald-400">
-                  {locationDiagnostic.privacyTruncatedCoords
-                    ? `${locationDiagnostic.privacyTruncatedCoords.lat.toFixed(3)}, ${locationDiagnostic.privacyTruncatedCoords.lng.toFixed(3)}`
-                    : 'N/A'}
+                <div className="text-sm font-bold text-[var(--foreground)] truncate">
+                  {locationDiagnostic.geocodingProvider || 'N/A'}
                 </div>
-                <div className="text-[10px] text-[var(--foreground-muted)]">
-                  Truncated to 3 decimal places
+                <div className="text-[10px] text-amber-600 dark:text-amber-400 font-mono">
+                  Status: {locationDiagnostic.providerStatus || 'N/A'}
+                </div>
+              </div>
+
+              {/* 3. Result Type & Selected Component */}
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 space-y-1">
+                <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
+                  Geographic Result Type
+                </span>
+                <div className="text-sm font-bold font-mono text-emerald-600 dark:text-emerald-400 truncate">
+                  {locationDiagnostic.resultType || 'N/A'}
+                </div>
+                <div className="text-[10px] text-[var(--foreground-muted)] truncate">
+                  Selected: {locationDiagnostic.selectedComponent || 'N/A'}
                 </div>
               </div>
 
               {/* 4. Fallback Status */}
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3 space-y-1">
                 <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
-                  Fallback Used?
+                  Fallback Status
                 </span>
                 <div className="pt-0.5">
                   <Badge variant={locationDiagnostic.fallbackUsed ? 'orange' : 'navy'}>
-                    {locationDiagnostic.fallbackUsed ? 'YES (Fallback Active)' : 'NO (Genuine Lookup)'}
+                    {locationDiagnostic.fallbackUsed ? 'YES (Fallback Active)' : 'NO (Live Provider)'}
                   </Badge>
                 </div>
                 <div className="text-[10px] text-[var(--foreground-muted)] truncate">
-                  {locationDiagnostic.fallbackUsed ? 'Catalog/Dynamic Synthesis' : 'Live Google Geocoder'}
+                  {locationDiagnostic.fallbackUsed ? 'Catalog / Fallback' : 'Area-based lookup'}
                 </div>
               </div>
             </div>
@@ -544,27 +555,123 @@ export function DevToolsPage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1">
                   <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
-                    Reverse Geocoding Result
+                    Resolved Locality
                   </span>
-                  <div className="text-sm font-semibold text-[var(--foreground)]">
-                    {locationDiagnostic.reverseGeocodeResult || 'Pending reverse geocode'}
+                  <div className="text-sm font-bold text-teal-600 dark:text-teal-400">
+                    {locationDiagnostic.resolvedLocality || 'Unresolved'}
                   </div>
                 </div>
 
                 <div className="space-y-1">
                   <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
-                    Canonical Awarely Area
+                    Resolved City
                   </span>
-                  <div className="text-sm font-bold text-teal-600 dark:text-teal-400">
-                    {locationDiagnostic.canonicalArea || 'Unresolved'}
+                  <div className="text-sm font-semibold text-[var(--foreground)]">
+                    {locationDiagnostic.resolvedCity || 'Unresolved'}
                   </div>
                 </div>
               </div>
 
+              {locationDiagnostic.approximateWarning && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                  <strong>Approximate Location Warning: </strong>
+                  {locationDiagnostic.approximateWarning}
+                </div>
+              )}
+
+              {/* Provider Metadata & Available Component Keys (no address values) */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-[var(--border)] pt-3 text-xs">
+                <div className="space-y-0.5">
+                  <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
+                    Provider Distance
+                  </span>
+                  <div className="font-mono font-semibold text-[var(--foreground)]">
+                    {locationDiagnostic.providerDistanceMeters !== null
+                      ? `${locationDiagnostic.providerDistanceMeters} m`
+                      : 'N/A'}
+                  </div>
+                </div>
+                <div className="space-y-0.5">
+                  <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
+                    Rank Confidence
+                  </span>
+                  <div className="font-mono font-semibold text-[var(--foreground)]">
+                    {locationDiagnostic.rankConfidence !== null
+                      ? locationDiagnostic.rankConfidence.toFixed(2)
+                      : 'N/A'}
+                  </div>
+                </div>
+                <div className="space-y-0.5">
+                  <span className="text-[10px] uppercase font-bold text-[var(--foreground-muted)]">
+                    Available Components
+                  </span>
+                  <div className="font-mono text-[11px] text-[var(--foreground)] truncate">
+                    {locationDiagnostic.availableComponents?.length > 0
+                      ? locationDiagnostic.availableComponents.join(', ')
+                      : 'None'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Haversine Coordinate Displacement Audit (Metres Only — No Raw Coords) */}
+              {locationDiagnostic.displacement && (
+                <div className="rounded-xl border border-cyan-500/30 bg-[var(--surface)] p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[10px] uppercase font-bold text-cyan-600 dark:text-cyan-400">
+                      Coordinate Displacement Audit (Haversine • Device vs. Area Centre)
+                    </span>
+                    <Badge
+                      variant={
+                        locationDiagnostic.displacement.displacementStage === 'none'
+                          ? 'navy'
+                          : 'orange'
+                      }
+                    >
+                      Stage: {locationDiagnostic.displacement.displacementStage}
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+                    <div>
+                      <div className="text-[var(--foreground-muted)]">Browser → Rounded</div>
+                      <div className="font-mono font-bold text-[var(--foreground)]">
+                        {locationDiagnostic.displacement.roundingDisplacementMeters} m
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--foreground-muted)]">Rounded → Request</div>
+                      <div className="font-mono font-bold text-[var(--foreground)]">
+                        {locationDiagnostic.displacement.requestDisplacementMeters} m
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--foreground-muted)]">Rounded → Feature</div>
+                      <div className="font-mono font-bold text-[var(--foreground)]">
+                        {locationDiagnostic.displacement.geoapifyReturnedDisplacementMeters !== null
+                          ? `${locationDiagnostic.displacement.geoapifyReturnedDisplacementMeters} m`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--foreground-muted)]">Rounded → Area Centre</div>
+                      <div className="font-mono font-bold text-[var(--foreground)]">
+                        {locationDiagnostic.displacement.areaCentreDisplacementMeters !== null
+                          ? `${locationDiagnostic.displacement.areaCentreDisplacementMeters} m`
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--foreground-muted)]">Browser → Marker</div>
+                      <div className="font-mono font-bold text-[var(--foreground)]">
+                        {locationDiagnostic.displacement.markerDisplacementMeters} m
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="border-t border-[var(--border)] pt-2.5 flex flex-col sm:flex-row sm:items-center justify-between text-xs text-[var(--foreground-muted)] gap-1">
                 <div>
-                  <strong className="text-[var(--foreground)]">Resolution Source: </strong>
-                  <span>{locationDiagnostic.resolutionSource}</span>
+                  Privacy-safe diagnostics: raw coordinates, full addresses, and API keys are never displayed.
                 </div>
                 <div className="italic text-[11px]">
                   Zero GPS persistence • Transient React state only
@@ -577,7 +684,7 @@ export function DevToolsPage() {
             <Compass className="h-8 w-8 text-[var(--foreground-muted)] mx-auto opacity-50" />
             <h4 className="text-sm font-bold text-[var(--foreground)]">No Active Location Probe Yet</h4>
             <p className="text-xs text-[var(--foreground-muted)] max-w-md mx-auto">
-              Click &quot;Test Near Me Request&quot; to invoke a fresh browser location request and inspect raw accuracy, timestamps, reverse geocoding, and canonical area resolution.
+              Click &quot;Test Near Me Request&quot; to invoke a fresh browser location request and inspect accuracy, request age, provider status, and area-level resolution.
             </p>
           </div>
         )}
@@ -944,6 +1051,19 @@ export function DevToolsPage() {
           </p>
         )}
       </Card>
+      {/* ── SECTION 5: GEMINI AI DIAGNOSTICS (DEV LOCALHOST ONLY) ── */}
+      {import.meta.env.DEV && DevGeminiDiagnosticsPanel && (
+        <Suspense fallback={null}>
+          <DevGeminiDiagnosticsPanel />
+        </Suspense>
+      )}
+
+      {/* ── SECTION 6: SAFETY CIRCLE DIAGNOSTICS (DEV LOCALHOST ONLY) ── */}
+      {import.meta.env.DEV && DevSafetyCircleDiagnosticsPanel && (
+        <Suspense fallback={null}>
+          <DevSafetyCircleDiagnosticsPanel />
+        </Suspense>
+      )}
     </div>
   )
 }

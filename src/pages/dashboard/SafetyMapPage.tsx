@@ -25,10 +25,13 @@ export function SafetyMapPage() {
     coarseLocation,
     isLocating,
     requestCoarseLocation,
+    requestCurrentLocation,
     lastElevationNotice,
     clearElevationNotice,
     currentLocationNotice,
+    currentLocationError,
     clearCurrentLocationNotice,
+    clearCurrentLocationError,
   } = useArea()
 
   const [filterCity, setFilterCity] = useState<string>('all')
@@ -110,14 +113,43 @@ export function SafetyMapPage() {
           <div className="pointer-events-auto max-w-xl rounded-2xl border border-teal-500/40 bg-[var(--surface)]/95 p-3.5 text-xs text-teal-800 dark:text-teal-200 flex items-start justify-between gap-3 shadow-2xl backdrop-blur-xl animate-in slide-in-from-top-2 duration-200">
             <div className="flex items-start gap-2">
               <Compass className="h-4 w-4 text-teal-500 shrink-0 mt-0.5" />
-              <div>
-                <strong className="text-[var(--foreground)] font-semibold">Current Area: </strong>
-                {currentLocationNotice}
-              </div>
+              <div>{currentLocationNotice}</div>
             </div>
             <button
               onClick={clearCurrentLocationNotice}
               className="text-teal-500 hover:text-[var(--foreground)] p-0.5"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Current Location Error Notice */}
+        {currentLocationError && (
+          <div className="pointer-events-auto max-w-xl rounded-2xl border border-rose-500/40 bg-[var(--surface)]/95 p-3.5 text-xs text-rose-800 dark:text-rose-200 flex items-start justify-between gap-3 shadow-2xl backdrop-blur-xl animate-in slide-in-from-top-2 duration-200">
+            <div className="flex items-start gap-2">
+              <Info className="h-4 w-4 text-rose-500 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div>{currentLocationError}</div>
+                <div className="flex items-center gap-3">
+                  <button
+                    onClick={() => requestCurrentLocation()}
+                    className="font-bold underline hover:opacity-80"
+                  >
+                    Retry
+                  </button>
+                  <button
+                    onClick={() => navigate('/search')}
+                    className="font-bold underline text-teal-600 dark:text-teal-300 hover:opacity-80"
+                  >
+                    Select Area Manually
+                  </button>
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={clearCurrentLocationError}
+              className="text-rose-500 hover:text-[var(--foreground)] p-0.5"
             >
               <X className="h-3.5 w-3.5" />
             </button>

@@ -24,9 +24,10 @@ import { ConfidenceBadge } from '@/components/design-system/ConfidenceBadge'
 import { DataFreshnessBadge } from '@/components/awareness/DataFreshnessBadge'
 import { EmptyState } from '@/components/design-system/EmptyState'
 import { adminService, type ModerationStats } from '@/services/admin.service'
+import { firestoreService } from '@/services/firestore.service'
+import { isFirebaseConfigured } from '@/config/firebase.config'
 import type { Report, ModerationStatus } from '@/types/report'
 import type { AdminAuditLog } from '@/types/admin'
-import { Timestamp } from 'firebase/firestore'
 
 export function AdminDashboardPage() {
   const { user, userProfile, isAdmin } = useAuth()
@@ -69,89 +70,38 @@ export function AdminDashboardPage() {
 
   // ── INITIAL DATA LOAD & SYNC ───────────────────────────────────────
   useEffect(() => {
-    // Combine seed mock reports and user submitted reports
-    const defaultModerationSeed: Report[] = [
-      {
-        id: 'rep-mod-1',
-        areaId: 'area-delhi-rail-corridor',
-        areaName: 'Old Delhi Transit & Railway Perimeter',
-        rating: 1,
-        timeContext: 'night',
-        tags: ['Poor lighting', 'Isolated'],
-        note: 'Streetlamps near underpass 3 are non-functional. Isolated foot traffic after 10 PM.',
-        photoUrl: 'https://images.unsplash.com/photo-1509198397868-475647b2a1e5?auto=format&fit=crop&w=600&q=80',
-        createdAt: Timestamp.fromMillis(Date.now() - 35 * 60 * 1000),
-        moderationStatus: 'pending',
-        weight: 1.0,
-        platform: 'web',
-        isAnonymous: true,
-        reporterRef: 'usr-***38a',
-      },
-      {
-        id: 'rep-mod-2',
-        areaId: 'area-delhi-hauz-khas',
-        areaName: 'Hauz Khas Village & Environs',
-        rating: 3,
-        timeContext: 'evening',
-        tags: ['Crowded', 'Poor lighting'],
-        note: 'Crowded restaurant alley, but dim lighting near the deer park exit gate.',
-        photoUrl: null,
-        createdAt: Timestamp.fromMillis(Date.now() - 2 * 3600 * 1000),
-        moderationStatus: 'pending',
-        weight: 1.0,
-        platform: 'web',
-        isAnonymous: false,
-        reporterRef: 'usr-***91b',
-      },
-      {
-        id: 'rep-mod-3',
-        areaId: 'area-mumbai-colaba',
-        areaName: 'Colaba & Gateway Promenade',
-        rating: 5,
-        timeContext: 'day',
-        tags: ['Well-lit', 'High foot traffic', 'Police presence'],
-        note: 'Very high police presence near monument. Active crowds and opened shops.',
-        photoUrl: null,
-        createdAt: Timestamp.fromMillis(Date.now() - 6 * 3600 * 1000),
-        moderationStatus: 'approved',
-        weight: 1.0,
-        platform: 'web',
-        isAnonymous: false,
-        reporterRef: 'usr-***44c',
-      },
-      {
-        id: 'rep-mod-4',
-        areaId: 'area-delhi-cp',
-        areaName: 'Connaught Place (Inner & Outer Circle)',
-        rating: 1,
-        timeContext: 'night',
-        tags: ['Isolated'],
-        note: 'Spam submission: promotional flyer advertised for illegal watch store.',
-        photoUrl: null,
-        createdAt: Timestamp.fromMillis(Date.now() - 12 * 3600 * 1000),
-        moderationStatus: 'flagged',
-        weight: 1.0,
-        platform: 'web',
-        isAnonymous: true,
-        reporterRef: 'usr-***02x',
-      },
-    ]
+    let active = true
 
-    const merged = [
-      ...userReports.map((r) => adminService.sanitizeReportForAdmin(r)),
-      ...defaultModerationSeed,
-    ]
+    async function loadModerationQueue() {
+      try {
+        if (isFirebaseConfigured) {
+          const liveReports = await firestoreService.getAllReportsForModeration('all', 100)
+          if (!active) return
+          const sanitized = liveReports.map((r) => adminService.sanitizeReportForAdmin(r))
+          setReports(sanitized)
+          setStats(adminService.computeStatistics(sanitized))
+        } else {
+          // Offline preview fallback (never mixed into live Firestore moderation queue)
+          const offlinePreviewReports = userReports.map((r) => adminService.sanitizeReportForAdmin(r))
+          setReports(offlinePreviewReports)
+          setStats(adminService.computeStatistics(offlinePreviewReports))
+        }
 
-    // Deduplicate by id
-    const uniqueMap = new Map<string, Report>()
-    merged.forEach((r) => uniqueMap.set(r.id, r))
-    const reportList = Array.from(uniqueMap.values())
+        const logs = await adminService.getAuditLogs()
+        if (active) setAuditLogs(logs)
+      } catch (err: any) {
+        if (active) {
+          setActionNotice(
+            `Unable to load moderation queue: ${err?.message || 'Permission denied or network error.'}`,
+          )
+        }
+      }
+    }
 
-    setReports(reportList)
-    setStats(adminService.computeStatistics(reportList))
-
-    // Load audit logs
-    adminService.getAuditLogs().then(setAuditLogs)
+    loadModerationQueue()
+    return () => {
+      active = false
+    }
   }, [userReports])
 
   // ── MODERATION ACTIONS ─────────────────────────────────────────────
@@ -163,104 +113,123 @@ export function AdminDashboardPage() {
   }
 
   async function handleApprove(report: Report) {
-    const { auditLog } = await adminService.approveReport(
-      adminActor,
-      report.id,
-      report.areaId,
-      report.areaName,
-    )
+    try {
+      const { auditLog, scoreResult } = await adminService.approveReport(
+        adminActor,
+        report.id,
+        report.areaId,
+        report.areaName,
+      )
 
-    const updated = reports.map((r) =>
-      r.id === report.id ? { ...r, moderationStatus: 'approved' as ModerationStatus } : r,
-    )
-    setReports(updated)
-    setStats(adminService.computeStatistics(updated))
-    setAuditLogs([auditLog, ...auditLogs])
+      const updated = reports.map((r) =>
+        r.id === report.id ? { ...r, moderationStatus: 'approved' as ModerationStatus } : r,
+      )
+      setReports(updated)
+      setStats(adminService.computeStatistics(updated))
+      setAuditLogs([auditLog, ...auditLogs])
 
-    // Downstream update context metrics
-    updateAreaMetrics(report.areaId, {
-      reportCount: (areas.find((a) => a.id === report.areaId)?.reportCount || 0) + 1,
-    })
+      const computed = (scoreResult as { scoreResult?: { reportCount?: number; overallScore?: number | null } } | undefined)?.scoreResult
+      if (computed && typeof computed.reportCount === 'number') {
+        updateAreaMetrics(report.areaId, {
+          reportCount: computed.reportCount,
+          overallScore: computed.overallScore,
+        })
+      }
 
-    setActionNotice(
-      `Report ${report.id} approved. Recalculated area score & invalidated AI summary for ${report.areaName || 'area'}.`,
-    )
-    if (selectedReportForReview?.id === report.id) setSelectedReportForReview(null)
+      setActionNotice(
+        `Report ${report.id} approved. Recalculated area score from approved reports for ${report.areaName || 'area'}.`,
+      )
+      if (selectedReportForReview?.id === report.id) setSelectedReportForReview(null)
+    } catch (err: any) {
+      setActionNotice(`Approval failed: ${err?.message || 'Permission denied or write error.'}`)
+    }
   }
 
   async function handleConfirmReject() {
     if (!rejectionModalReport) return
     const reason = rejectionReason.trim() || 'Violates community veracity guidelines'
 
-    const { auditLog } = await adminService.rejectReport(
-      adminActor,
-      rejectionModalReport.id,
-      rejectionModalReport.areaId,
-      reason,
-      rejectionModalReport.areaName,
-    )
+    try {
+      const { auditLog } = await adminService.rejectReport(
+        adminActor,
+        rejectionModalReport.id,
+        rejectionModalReport.areaId,
+        reason,
+        rejectionModalReport.areaName,
+      )
 
-    const updated = reports.map((r) =>
-      r.id === rejectionModalReport.id
-        ? { ...r, moderationStatus: 'rejected' as ModerationStatus, moderationReason: reason }
-        : r,
-    )
-    setReports(updated)
-    setStats(adminService.computeStatistics(updated))
-    setAuditLogs([auditLog, ...auditLogs])
+      const updated = reports.map((r) =>
+        r.id === rejectionModalReport.id
+          ? { ...r, moderationStatus: 'rejected' as ModerationStatus, moderationReason: reason }
+          : r,
+      )
+      setReports(updated)
+      setStats(adminService.computeStatistics(updated))
+      setAuditLogs([auditLog, ...auditLogs])
 
-    setActionNotice(`Report ${rejectionModalReport.id} rejected. Logged audit trail and recomputed score.`)
-    setRejectionModalReport(null)
-    setRejectionReason('')
-    if (selectedReportForReview?.id === rejectionModalReport.id) setSelectedReportForReview(null)
+      setActionNotice(`Report ${rejectionModalReport.id} rejected. Logged audit trail and recomputed score.`)
+      setRejectionModalReport(null)
+      setRejectionReason('')
+      if (selectedReportForReview?.id === rejectionModalReport.id) setSelectedReportForReview(null)
+    } catch (err: any) {
+      setActionNotice(`Rejection failed: ${err?.message || 'Permission denied or write error.'}`)
+    }
   }
 
   async function handleConfirmFlag() {
     if (!flagModalReport) return
     const reason = flagReason.trim() || 'Suspected coordinate harassment or inappropriate note'
 
-    const auditLog = await adminService.flagReport(
-      adminActor,
-      flagModalReport.id,
-      flagModalReport.areaId,
-      reason,
-      flagModalReport.areaName,
-    )
+    try {
+      const auditLog = await adminService.flagReport(
+        adminActor,
+        flagModalReport.id,
+        flagModalReport.areaId,
+        reason,
+        flagModalReport.areaName,
+      )
 
-    const updated = reports.map((r) =>
-      r.id === flagModalReport.id
-        ? { ...r, moderationStatus: 'flagged' as ModerationStatus, moderationReason: reason }
-        : r,
-    )
-    setReports(updated)
-    setStats(adminService.computeStatistics(updated))
-    setAuditLogs([auditLog, ...auditLogs])
+      const updated = reports.map((r) =>
+        r.id === flagModalReport.id
+          ? { ...r, moderationStatus: 'flagged' as ModerationStatus, moderationReason: reason }
+          : r,
+      )
+      setReports(updated)
+      setStats(adminService.computeStatistics(updated))
+      setAuditLogs([auditLog, ...auditLogs])
 
-    setActionNotice(`Report ${flagModalReport.id} flagged for review. Audit log recorded.`)
-    setFlagModalReport(null)
-    setFlagReason('')
-    if (selectedReportForReview?.id === flagModalReport.id) setSelectedReportForReview(null)
+      setActionNotice(`Report ${flagModalReport.id} flagged for review. Audit log recorded.`)
+      setFlagModalReport(null)
+      setFlagReason('')
+      if (selectedReportForReview?.id === flagModalReport.id) setSelectedReportForReview(null)
+    } catch (err: any) {
+      setActionNotice(`Flag failed: ${err?.message || 'Permission denied or write error.'}`)
+    }
   }
 
   async function handleRemoveContent(report: Report) {
     if (!confirm('Are you sure you want to remove this inappropriate report? This action will be audited.'))
       return
 
-    const { auditLog } = await adminService.removeReport(
-      adminActor,
-      report.id,
-      report.areaId,
-      'Inappropriate content removed by administrator',
-      report.areaName,
-    )
+    try {
+      const { auditLog } = await adminService.removeReport(
+        adminActor,
+        report.id,
+        report.areaId,
+        'Inappropriate content removed by administrator',
+        report.areaName,
+      )
 
-    const updated = reports.filter((r) => r.id !== report.id)
-    setReports(updated)
-    setStats(adminService.computeStatistics(updated))
-    setAuditLogs([auditLog, ...auditLogs])
+      const updated = reports.filter((r) => r.id !== report.id)
+      setReports(updated)
+      setStats(adminService.computeStatistics(updated))
+      setAuditLogs([auditLog, ...auditLogs])
 
-    setActionNotice(`Inappropriate content ${report.id} removed. Area metrics recalculated.`)
-    if (selectedReportForReview?.id === report.id) setSelectedReportForReview(null)
+      setActionNotice(`Inappropriate content ${report.id} removed. Area metrics recalculated.`)
+      if (selectedReportForReview?.id === report.id) setSelectedReportForReview(null)
+    } catch (err: any) {
+      setActionNotice(`Removal failed: ${err?.message || 'Permission denied or write error.'}`)
+    }
   }
 
   // ── FILTERED REPORTS ───────────────────────────────────────────────

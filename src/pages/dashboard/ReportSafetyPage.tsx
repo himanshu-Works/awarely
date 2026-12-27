@@ -1,24 +1,23 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   ShieldCheck,
   CheckCircle2,
   ArrowRight,
   Camera,
-  X,
   AlertTriangle,
   Clock,
-  Sparkles,
   Info,
   MapPin,
   RefreshCw,
 } from 'lucide-react'
 import { useArea } from '@/contexts/AreaContext'
+import { useAuth } from '@/contexts/AuthContext'
+import { isFirebaseConfigured } from '@/config/firebase.config'
 import { Button } from '@/components/design-system/Button'
 import { Select } from '@/components/design-system/Select'
 import { Card } from '@/components/design-system/Card'
 import { feedbackService, type FeedbackSubmissionResult } from '@/services/feedback.service'
-import { optimizeImage } from '@/utils/image-optimizer'
 
 const REQUIRED_TAGS = [
   'Poor lighting',
@@ -42,6 +41,8 @@ const ADDITIONAL_TAGS = [
 export function ReportSafetyPage() {
   const navigate = useNavigate()
   const { areas, selectedArea, addUserReport } = useArea()
+  const { user, isGuest } = useAuth()
+  const requiresAccountSignIn = isFirebaseConfigured && (!user || isGuest)
 
   // Form State
   const [targetAreaId, setTargetAreaId] = useState<string>(selectedArea?.id || areas[0]?.id || '')
@@ -50,17 +51,14 @@ export function ReportSafetyPage() {
   const [selectedTags, setSelectedTags] = useState<string[]>(['Well-lit'])
   const [note, setNote] = useState<string>('')
   const [isAnonymous, setIsAnonymous] = useState<boolean>(true)
-  const [photoFile, setPhotoFile] = useState<File | null>(null)
-  const [photoPreview, setPhotoPreview] = useState<string | null>(null)
 
-  // Pipeline UX State
+  // Pipeline UX State (distinguishes pending sync, submitted, and failed)
   const [submitting, setSubmitting] = useState<boolean>(false)
   const [progressStep, setProgressStep] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
   const [cooldownSeconds, setCooldownSeconds] = useState<number>(0)
   const [submissionResult, setSubmissionResult] = useState<FeedbackSubmissionResult | null>(null)
 
-  const fileInputRef = useRef<HTMLInputElement>(null)
   const activeTargetArea = areas.find((a) => a.id === targetAreaId)
 
   // Sync targetAreaId if selectedArea changes from outer context
@@ -99,36 +97,15 @@ export function ReportSafetyPage() {
     }
   }
 
-  function handlePhotoSelect(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
-    if (!file) return
-
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      setError('Please upload a valid image file (JPEG, PNG, or WebP).')
-      return
-    }
-
-    if (file.size > 5 * 1024 * 1024) {
-      setError('Photo exceeds the 5MB size limit.')
-      return
-    }
-
-    setError(null)
-    optimizeImage(file).then((optimized) => {
-      setPhotoFile(optimized)
-      setPhotoPreview(URL.createObjectURL(optimized))
-    })
-  }
-
-  function handleRemovePhoto() {
-    if (photoPreview) URL.revokeObjectURL(photoPreview)
-    setPhotoFile(null)
-    setPhotoPreview(null)
-    if (fileInputRef.current) fileInputRef.current.value = ''
-  }
-
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
+    if (submitting) return
+
+    if (requiresAccountSignIn) {
+      setError('Please sign in with a registered account (non-guest) to submit community reports.')
+      return
+    }
+
     if (!targetAreaId) {
       setError('Please select a geographic area.')
       return
@@ -146,7 +123,7 @@ export function ReportSafetyPage() {
 
     setSubmitting(true)
     setError(null)
-    setProgressStep('Initiating verification pipeline...')
+    setProgressStep('Saving report to Firestore (pending verification)...')
 
     try {
       const result = await addUserReport({
@@ -156,14 +133,19 @@ export function ReportSafetyPage() {
         timeContext,
         tags: selectedTags,
         note: note.trim() || undefined,
-        photoFile,
+        photoFile: null, // Spark-compatible: cloud photo uploads disabled
+        photoUrl: null,
         isAnonymous,
       })
 
       setSubmissionResult(result)
     } catch (err: unknown) {
       console.error('Feedback pipeline error:', err)
-      setError(err instanceof Error ? err.message : 'Could not submit report. Please try again.')
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not save your report to Firestore. Please try again.',
+      )
     } finally {
       setSubmitting(false)
       setProgressStep('')
@@ -206,33 +188,26 @@ export function ReportSafetyPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-[var(--border)] text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-[var(--border)] text-xs">
             <div className="p-2.5 rounded-xl bg-[var(--surface-muted)] border border-[var(--border)]">
-              <span className="text-[var(--foreground-muted)] block text-[11px]">Area Reports</span>
-              <strong className="text-[var(--foreground)] text-base font-bold">
-                {submissionResult.recomputedMetrics.reportCount}
+              <span className="text-[var(--foreground-muted)] block text-[11px]">Persistence Status</span>
+              <strong className="text-teal-600 dark:text-teal-400 text-sm font-bold uppercase">
+                {submissionResult.syncState}
               </strong>
             </div>
 
             <div className="p-2.5 rounded-xl bg-[var(--surface-muted)] border border-[var(--border)]">
-              <span className="text-[var(--foreground-muted)] block text-[11px]">Recomputed Score</span>
-              <strong className="text-teal-600 dark:text-teal-400 text-base font-bold">
-                {submissionResult.recomputedMetrics.overallScore}/100
+              <span className="text-[var(--foreground-muted)] block text-[11px]">Moderation Status</span>
+              <strong className="text-amber-600 dark:text-amber-300 text-sm font-bold uppercase">
+                {submissionResult.moderationStatus}
               </strong>
             </div>
 
             <div className="p-2.5 rounded-xl bg-[var(--surface-muted)] border border-[var(--border)]">
-              <span className="text-[var(--foreground-muted)] block text-[11px]">Confidence</span>
-              <strong className="text-[var(--foreground)] text-base font-bold capitalize">
-                {submissionResult.recomputedMetrics.confidence}
+              <span className="text-[var(--foreground-muted)] block text-[11px]">Public Score Impact</span>
+              <strong className="text-[var(--foreground)] text-xs font-semibold">
+                Pending Admin Approval
               </strong>
-            </div>
-
-            <div className="p-2.5 rounded-xl bg-[var(--surface-muted)] border border-[var(--border)]">
-              <span className="text-[var(--foreground-muted)] block text-[11px]">AI Synthesis</span>
-              <span className="text-amber-600 dark:text-amber-300 text-xs font-semibold flex items-center gap-1 mt-0.5">
-                <Sparkles className="h-3 w-3" /> Cache Cleared
-              </span>
             </div>
           </div>
         </Card>
@@ -246,7 +221,6 @@ export function ReportSafetyPage() {
               setSubmissionResult(null)
               setSelectedTags(['Well-lit'])
               setNote('')
-              handleRemovePhoto()
             }}
           >
             Submit Another Report
@@ -290,6 +264,22 @@ export function ReportSafetyPage() {
               <strong className="text-[var(--foreground)]">{cooldownSeconds} seconds</strong> before submitting another report for this area.
             </p>
           </div>
+        </div>
+      )}
+
+      {/* Sign-in Required Banner for Guest / Signed-out Users */}
+      {requiresAccountSignIn && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-800 dark:text-amber-200">
+          <div className="flex items-start gap-2.5">
+            <ShieldCheck className="h-5 w-5 shrink-0 text-amber-500 mt-0.5" />
+            <div>
+              <strong className="block">Registered Account Required</strong>
+              <span>To protect community data integrity, guest accounts can browse areas but must sign in to submit reports.</span>
+            </div>
+          </div>
+          <Button variant="primary" size="sm" onClick={() => navigate('/login')}>
+            Sign In
+          </Button>
         </div>
       )}
 
@@ -486,43 +476,20 @@ export function ReportSafetyPage() {
             </p>
           </div>
 
-          {/* 6. Optional Contextual Photo */}
+          {/* 6. Optional Contextual Photo (Disabled under Firebase Spark) */}
           <div className="space-y-2">
             <label className="text-xs font-bold uppercase tracking-wider text-[var(--foreground-secondary)]">
-              6. Contextual Photo (Optional)
+              6. Contextual Photo (Temporarily Unavailable)
             </label>
-
-            {photoPreview ? (
-              <div className="relative inline-block rounded-2xl overflow-hidden border border-[var(--border)]">
-                <img
-                  src={photoPreview}
-                  alt="Contextual observation preview"
-                  className="h-36 w-auto object-cover rounded-2xl"
-                />
-                <button
-                  type="button"
-                  onClick={handleRemovePhoto}
-                  className="absolute top-2 right-2 rounded-full bg-[var(--surface)] p-1 text-[var(--foreground-muted)] hover:text-rose-500 border border-[var(--border)]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
+            <div className="flex items-start gap-2.5 rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface-muted)] p-4 text-xs text-[var(--foreground-muted)] opacity-80">
+              <Camera className="h-4 w-4 text-[var(--foreground-muted)] shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <span className="font-semibold text-[var(--foreground)]">Cloud photo uploads disabled on Spark plan</span>
+                <p>
+                  Firebase Storage requires the Blaze plan. Text-based community reporting remains fully active, and images are never saved as temporary previews or base64 strings in Firestore.
+                </p>
               </div>
-            ) : (
-              <div
-                onClick={() => fileInputRef.current?.click()}
-                className="flex items-center justify-center gap-2 rounded-2xl border border-dashed border-[var(--border)] bg-[var(--surface-muted)] p-4 text-xs text-[var(--foreground-muted)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)] cursor-pointer transition"
-              >
-                <Camera className="h-4 w-4 text-[var(--primary)]" />
-                <span>Attach an environmental photo (street lighting, road condition, max 5MB)</span>
-              </div>
-            )}
-            <input
-              type="file"
-              ref={fileInputRef}
-              onChange={handlePhotoSelect}
-              accept="image/jpeg,image/png,image/webp"
-              className="hidden"
-            />
+            </div>
           </div>
 
           {/* 7. Anonymous Toggle & Privacy Guarantee */}
@@ -552,7 +519,7 @@ export function ReportSafetyPage() {
               size="lg"
               className="w-full text-sm font-bold"
               isLoading={submitting}
-              disabled={submitting || selectedTags.length === 0 || cooldownSeconds > 0}
+              disabled={submitting || requiresAccountSignIn || selectedTags.length === 0 || cooldownSeconds > 0}
             >
               {submitting
                 ? progressStep || 'Submitting to pipeline...'

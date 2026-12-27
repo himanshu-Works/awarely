@@ -19,6 +19,10 @@
 import { Timestamp } from 'firebase/firestore'
 import { firestoreService } from './firestore.service'
 import { functionsService } from './functions.service'
+import {
+  isDuplicateTrustedContact,
+  normalizeInternationalPhone,
+} from '@/utils/emergency-assistance'
 import type { TrustedContact } from '@/types/user'
 import type {
   SafetyEvent,
@@ -71,7 +75,12 @@ export class SafetyCircleService {
   /**
    * Validate a contact's data fields.
    */
-  validateContactInput(input: ContactInput, existingCount: number = 0): ValidationResult {
+  validateContactInput(
+    input: ContactInput,
+    existingCount: number = 0,
+    existingContacts: TrustedContact[] = [],
+    editingContactId?: string | null,
+  ): ValidationResult {
     const errors: Record<string, string> = {}
 
     if (!input.name || !input.name.trim()) {
@@ -80,6 +89,9 @@ export class SafetyCircleService {
       errors.name = 'Contact name must be 60 characters or fewer.'
     }
 
+    let parsedEmail: string | null = null
+    let parsedPhone: string | null = null
+
     if (!input.identifier || !input.identifier.trim()) {
       errors.identifier = 'Email or phone number is required.'
     } else {
@@ -87,9 +99,25 @@ export class SafetyCircleService {
       const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)
       const isPhone = /^[+]?[(]?[0-9]{1,4}[)]?[-\s./0-9]{6,15}$/.test(trimmed)
 
-      if (!isEmail && !isPhone) {
-        errors.identifier = 'Please provide a valid email address or phone number.'
+      if (isEmail) {
+        parsedEmail = trimmed
+      } else if (isPhone) {
+        parsedPhone = normalizeInternationalPhone(trimmed) || trimmed
+      } else {
+        errors.identifier = 'Please provide a valid email address or international phone number.'
       }
+    }
+
+    if (
+      (parsedEmail || parsedPhone) &&
+      existingContacts.length > 0 &&
+      isDuplicateTrustedContact(
+        { email: parsedEmail, phone: parsedPhone },
+        existingContacts,
+        editingContactId,
+      )
+    ) {
+      errors.duplicate = 'This contact is already in your Safety Circle.'
     }
 
     if (!input.relationship || !input.relationship.trim()) {
@@ -181,22 +209,34 @@ export class SafetyCircleService {
         // In production, delegate directly to Cloud Function sendCircleAlert
         // for secure server-side email dispatch.
         // For the web prototype / offline fallback, record a simulated sent audit.
-        let status: 'sent' | 'failed' = 'sent'
-        let messageId = `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`
+        let status: 'sent' | 'failed' = 'failed'
+        const messageId = `msg-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`
+        let dispatchError: string | undefined
 
         try {
           if (functionsService.sendCircleAlert) {
-            await functionsService.sendCircleAlert({
+            const fnRes = await functionsService.sendCircleAlert({
               areaId: 'area-alert',
               areaName: eventDetails.areaName,
               userAlias: eventDetails.userAlias || 'Awarely User',
               personalMessage: messageContent,
               timestamp: new Date().toISOString(),
             })
+            if (fnRes?.success === true) {
+              status = 'sent'
+            } else {
+              dispatchError =
+                'Automated server delivery unavailable. Please use WhatsApp, SMS, or call directly.'
+            }
+          } else {
+            dispatchError =
+              'Automated server delivery unavailable on the no-cost Spark plan.'
           }
         } catch {
-          // Fallback to prototype dispatch simulation when cloud functions are not deployed locally
-          status = 'sent'
+          // Honest status: NEVER claim a contact was notified when delivery failed or is unavailable.
+          status = 'failed'
+          dispatchError =
+            'Automated server delivery unavailable. Please continue via WhatsApp, SMS, or phone call.'
         }
 
         audits.push({
@@ -207,6 +247,7 @@ export class SafetyCircleService {
           status,
           sentAt: now,
           messageId,
+          ...(dispatchError ? { error: dispatchError } : {}),
         })
       } catch (err) {
         audits.push({
@@ -240,27 +281,26 @@ export class SafetyCircleService {
     approximateLocation?: { lat: number; lng: number } | null
   }): string {
     const sender = details.userAlias || 'Your Awarely contact'
-    const locationSnapshot = details.approximateLocation
-      ? ` (approximate coords: ${details.approximateLocation.lat.toFixed(3)}, ${details.approximateLocation.lng.toFixed(3)})`
-      : ''
+    // Privacy guarantee: NEVER include raw GPS coordinates in contact messages.
+    const safeAreaLabel = details.areaName || 'an approximate nearby area'
 
     switch (details.eventType) {
       case 'manual_unsafe':
-        return `Awarely Alert: ${sender} flagged that they feel uncomfortable or unsafe in ${details.areaName}${locationSnapshot}.${
+        return `Awarely Alert: ${sender} flagged that they feel uncomfortable or unsafe near ${safeAreaLabel}.${
           details.note ? ` Note: "${details.note}"` : ''
         }`
 
       case 'safety_checkin':
-        return `Awarely Check-in: ${sender} checked in safely from ${details.areaName}.`
+        return `Awarely Check-in: ${sender} checked in safely near ${safeAreaLabel}.`
 
       case 'checkin_timeout':
-        return `Awarely Priority Alert: ${sender} did not respond to an automated safety check-in in ${details.areaName}${locationSnapshot}. Please reach out to verify their safety.`
+        return `Awarely Priority Alert: ${sender} did not respond to a safety check-in near ${safeAreaLabel}. Please reach out to verify their safety.`
 
       case 'high_concern_entry':
-        return `Awarely Awareness Notice: ${sender} entered ${details.areaName}, an area with recent community caution reports.`
+        return `Awarely Awareness Notice: ${sender} entered ${safeAreaLabel}, an area with recent community caution reports.`
 
       default:
-        return `Awarely Safety Notice from ${sender} regarding ${details.areaName}.`
+        return `Awarely Safety Notice from ${sender} regarding ${safeAreaLabel}.`
     }
   }
 

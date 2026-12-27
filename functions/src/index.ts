@@ -280,13 +280,19 @@ export const sendCircleAlert = onCall(async (request) => {
 
 /**
  * 5. onReportCreated
- * Updates aggregate area statistics when a report is added.
+ * Pending reports must NEVER increment public report counts or scores.
+ * Public aggregates update only after an authorized administrator approves a report.
  */
 export const onReportCreated = onDocumentCreated('reports/{reportId}', async (event) => {
   const snap = event.data;
   if (!snap) return;
   const report = snap.data();
   if (!report || !report.areaId) return;
+
+  // Never count pending, rejected, flagged, or demo reports in public aggregates
+  if (report.moderationStatus !== 'approved' || report.isDemo === true) {
+    return;
+  }
 
   const areaRef = db.collection('areas').doc(report.areaId);
   await db.runTransaction(async (t) => {
@@ -304,16 +310,23 @@ export const onReportCreated = onDocumentCreated('reports/{reportId}', async (ev
 /**
  * 6. setUserRole (HTTPS Callable)
  * Assigns custom user claims and updates user profile document.
- * Only callable by:
- * - Admin users
- * - Designated authorized developer accounts
+ * Strictly restricted to callers holding a verified Firebase Auth custom claim { role: 'admin' }.
+ * No email substring, email domain, or Firestore-document self-promotion is permitted.
  */
 export const setUserRole = onCall(async (request) => {
   if (!request.auth) {
     throw new HttpsError('unauthenticated', 'Authentication required.');
   }
 
-  const callerUid = request.auth.uid;
+  // Trusted authorization ONLY via verified custom claim on the Firebase ID token
+  const isCallerAdmin = request.auth.token.role === 'admin';
+  if (!isCallerAdmin) {
+    throw new HttpsError(
+      'permission-denied',
+      'Unauthorized: Only verified administrators (custom claim role=admin) can assign roles.'
+    );
+  }
+
   const { targetUid, targetEmail, role } = request.data || {};
 
   if (!role || !['user', 'dev', 'admin'].includes(role)) {
@@ -330,36 +343,14 @@ export const setUserRole = onCall(async (request) => {
     }
   }
 
-  if (!finalTargetUid) {
+  if (!finalTargetUid || typeof finalTargetUid !== 'string') {
     throw new HttpsError('invalid-argument', 'targetUid or targetEmail is required.');
   }
 
-  // Check caller authorization
-  const callerSnap = await db.collection('users').doc(callerUid).get();
-  const callerData = callerSnap.data();
-  const isCallerAdmin = request.auth.token.role === 'admin' || callerData?.role === 'admin';
-
-  if (!isCallerAdmin) {
-    const callerEmail = (request.auth.token.email || callerData?.email || '').toLowerCase();
-    const isSelfPromotion = callerUid === finalTargetUid;
-    const isAuthorizedDevEmail =
-      callerEmail.includes('dev') ||
-      callerEmail.includes('admin') ||
-      callerEmail.endsWith('@awarely.test') ||
-      callerEmail.endsWith('@google.com');
-
-    if (!isSelfPromotion || !isAuthorizedDevEmail) {
-      throw new HttpsError(
-        'permission-denied',
-        'Unauthorized: Only administrators or verified development test accounts can assign roles.'
-      );
-    }
-  }
-
-  // Set Firebase Auth custom claims
+  // Set Firebase Auth custom claims (authoritative source of truth)
   await getAuth().setCustomUserClaims(finalTargetUid, { role });
 
-  // Update Firestore user document
+  // Mirror role in Firestore user profile document for UI display only
   await db.collection('users').doc(finalTargetUid).set(
     {
       role,

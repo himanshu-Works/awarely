@@ -117,7 +117,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const currentRole: UserRole = customClaimRole || userProfile?.role || 'user'
+  // Under live Firebase Auth, trust verified custom claims exclusively so a client or
+  // tampered Firestore document cannot elevate UI privileges.
+  const currentRole: UserRole = isFirebaseConfigured
+    ? (customClaimRole || 'user')
+    : (customClaimRole || userProfile?.role || 'user')
 
   const value: AuthContextValue = {
     user,
